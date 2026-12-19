@@ -1,0 +1,300 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    background-color: #fbf8f2;
+    color: #172621;
+    overflow-x: hidden;
+    background-image:
+      radial-gradient(circle at 10% 8%, rgba(15, 61, 46, 0.06), transparent 34%),
+      radial-gradient(circle at 90% 10%, rgba(159, 18, 57, 0.05), transparent 32%),
+      radial-gradient(circle at 50% 95%, rgba(212, 163, 56, 0.06), transparent 40%);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: "Fraunces", Georgia, serif;
+  }
+}
+
+@keyframes pageFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes unwrapReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(34px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes gentleParcelFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes bowUntieLeft {
+  0% {
+    opacity: 1;
+    transform: rotate(0deg) scale(1);
+  }
+  55% {
+    opacity: 0.9;
+    transform: translate(-10px, -4px) rotate(-14deg) scale(1.04, 0.92);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-34px, -16px) rotate(-28deg) scale(0.7, 0.65);
+  }
+}
+
+@keyframes bowUntieRight {
+  0% {
+    opacity: 1;
+    transform: rotate(0deg) scale(1);
+  }
+  55% {
+    opacity: 0.9;
+    transform: translate(10px, -4px) rotate(14deg) scale(1.04, 0.92);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(34px, -16px) rotate(28deg) scale(0.7, 0.65);
+  }
+}
+
+@keyframes bowTailUnfurlLeft {
+  0% {
+    opacity: 1;
+    transform: rotate(0deg) scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-24px, 18px) rotate(18deg) scaleY(0.8);
+  }
+}
+
+@keyframes bowTailUnfurlRight {
+  0% {
+    opacity: 1;
+    transform: rotate(0deg) scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(24px, 18px) rotate(-18deg) scaleY(0.8);
+  }
+}
+
+@keyframes bowKnotRelax {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+}
+
+@keyframes ribbonPeelHorizontal {
+  0% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(0);
+  }
+}
+
+@keyframes ribbonPeelVertical {
+  0% {
+    opacity: 1;
+    transform: translateX(-50%) scaleY(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(-50%) scaleY(0);
+  }
+}
+
+@keyframes giftLidHingeOpen {
+  0% {
+    opacity: 1;
+    transform: perspective(900px) rotateX(0deg) translateY(0);
+  }
+  60% {
+    opacity: 1;
+    transform: perspective(900px) rotateX(68deg) translateY(-18px);
+  }
+  100% {
+    opacity: 0;
+    transform: perspective(900px) rotateX(108deg) translateY(-34px) scale(0.95);
+  }
+}
+
+@keyframes warmBoxGlow {
+  0% {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+@keyframes giftCardBloom {
+  0% {
+    opacity: 0;
+    transform: translateY(42px) scale(0.78);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(-6px) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes stageSoftFadeOut {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+.animate-page {
+  animation: pageFadeIn 0.28s ease-out forwards;
+}
+
+.animate-fade-up {
+  opacity: 0;
+  animation: pageFadeIn 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-unwrap {
+  animation: unwrapReveal 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-parcel-float {
+  animation: gentleParcelFloat 4.8s ease-in-out infinite;
+}
+
+.animate-bow-loop-left {
+  transform-box: fill-box;
+  transform-origin: right center;
+  animation: bowUntieLeft 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-bow-loop-right {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: bowUntieRight 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-bow-tail-left {
+  transform-box: fill-box;
+  transform-origin: top right;
+  animation: bowTailUnfurlLeft 0.82s cubic-bezier(0.22, 1, 0.36, 1) 0.06s forwards;
+}
+
+.animate-bow-tail-right {
+  transform-box: fill-box;
+  transform-origin: top left;
+  animation: bowTailUnfurlRight 0.82s cubic-bezier(0.22, 1, 0.36, 1) 0.06s forwards;
+}
+
+.animate-bow-knot {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bowKnotRelax 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-ribbon-peel-left {
+  transform-origin: left center;
+  animation: ribbonPeelHorizontal 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+}
+
+.animate-ribbon-peel-right {
+  transform-origin: right center;
+  animation: ribbonPeelHorizontal 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+}
+
+.animate-ribbon-peel-vertical {
+  transform-origin: bottom center;
+  animation: ribbonPeelVertical 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.12s forwards;
+}
+
+.animate-gift-lid-hinge {
+  transform-origin: top center;
+  animation: giftLidHingeOpen 0.9s cubic-bezier(0.22, 1, 0.36, 1) 0.58s forwards;
+}
+
+.animate-warm-glow {
+  opacity: 0;
+  animation: warmBoxGlow 0.85s ease-out 0.68s forwards;
+}
+
+.animate-gift-card-bloom {
+  opacity: 0;
+  animation: giftCardBloom 0.95s cubic-bezier(0.16, 1, 0.3, 1) 0.95s forwards;
+}
+
+.animate-stage-fade {
+  animation: stageSoftFadeOut 0.45s ease-out 1.65s forwards;
+}
+
+/* Smooth consistent button press micro-interaction */
+button {
+  transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-page,
+  .animate-fade-up,
+  .animate-parcel-float {
+    opacity: 1 !important;
+    animation: none !important;
+  }
+  button {
+    transition: none !important;
+  }
+  button:active:not(:disabled) {
+    transform: none !important;
+  }
+}

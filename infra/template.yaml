@@ -1,0 +1,161 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Secret Santa - Cognito, API Gateway HTTP API, and least-privilege IAM additions
+  reusing existing DynamoDB table `SecretSanta` and Lambda function `SecretSantaAPI` in ap-south-2.
+
+Parameters:
+  ExistingTableName:
+    Type: String
+    Default: SecretSanta
+  ExistingLambdaName:
+    Type: String
+    Default: SecretSantaAPI
+  ExistingLambdaRoleName:
+    Type: String
+    Default: SecretSantaAPI-role-cac2ei7r
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+
+Resources:
+  SecretSantaUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: SecretSantaUsers
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+        - Name: name
+          Required: true
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 6
+          RequireUppercase: false
+          RequireLowercase: false
+          RequireNumbers: false
+          RequireSymbols: false
+
+  SecretSantaUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: SecretSantaWebClient
+      UserPoolId: !Ref SecretSantaUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  # Least-privilege DynamoDB policy for SecretSantaAPI.
+  # Note: AWS IAM does NOT have a `dynamodb:TransactWriteItems` action;
+  # TransactWriteItems authorizes via the underlying item actions:
+  # PutItem, UpdateItem, DeleteItem, and ConditionCheckItem.
+  SecretSantaLeastPrivilegePolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: SecretSantaLeastPrivilegeDynamoDB
+      Roles:
+        - !Ref ExistingLambdaRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: SecretSantaTableAndIndexesRW
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:BatchGetItem
+              - dynamodb:Query
+              - dynamodb:ConditionCheckItem
+            Resource:
+              - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExistingTableName}
+              - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ExistingTableName}/index/*
+
+  SecretSantaHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: SecretSantaHTTPAPI
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+
+  CognitoAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      Name: CognitoJWT
+      ApiId: !Ref SecretSantaHttpApi
+      AuthorizerType: JWT
+      IdentitySource:
+        - $request.header.Authorization
+      JwtConfiguration:
+        Audience:
+          - !Ref SecretSantaUserPoolClient
+        Issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${SecretSantaUserPool}
+
+  LambdaIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ExistingLambdaName}
+      PayloadFormatVersion: '2.0'
+
+  HealthRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      RouteKey: GET /health
+      Target: !Sub integrations/${LambdaIntegration}
+
+  AuthenticatedRoutes:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      RouteKey: ANY /{proxy+}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+      Target: !Sub integrations/${LambdaIntegration}
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ExistingLambdaName
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${SecretSantaHttpApi}/*/*
+
+Outputs:
+  ApiEndpoint:
+    Value: !GetAtt SecretSantaHttpApi.ApiEndpoint
+  UserPoolId:
+    Value: !Ref SecretSantaUserPool
+  UserPoolClientId:
+    Value: !Ref SecretSantaUserPoolClient
