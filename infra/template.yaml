@@ -15,7 +15,8 @@ Parameters:
     Default: SecretSantaAPI-role-cac2ei7r
   AllowedOrigin:
     Type: String
-    Default: '*'
+    AllowedPattern: '^https://[a-zA-Z0-9.-]+(:[0-9]+)?$'
+    ConstraintDescription: Must be a single HTTPS frontend origin without a trailing slash (e.g. https://main.d123456.amplifyapp.com).
 
 Resources:
   SecretSantaUserPool:
@@ -72,7 +73,6 @@ Resources:
               - dynamodb:PutItem
               - dynamodb:UpdateItem
               - dynamodb:DeleteItem
-              - dynamodb:BatchGetItem
               - dynamodb:Query
               - dynamodb:ConditionCheckItem
             Resource:
@@ -91,11 +91,14 @@ Resources:
           - GET
           - POST
           - PUT
+          - PATCH
           - DELETE
           - OPTIONS
         AllowHeaders:
           - Content-Type
           - Authorization
+        AllowCredentials: false
+        MaxAge: 600
 
   CognitoAuthorizer:
     Type: AWS::ApiGatewayV2::Authorizer
@@ -125,11 +128,50 @@ Resources:
       RouteKey: GET /health
       Target: !Sub integrations/${LambdaIntegration}
 
-  AuthenticatedRoutes:
+  # Explicit HTTP method routes instead of `ANY /{proxy+}` so API Gateway
+  # automatically serves unauthenticated CORS OPTIONS preflight responses
+  # from CorsConfiguration without invoking CognitoAuthorizer or Lambda.
+  AuthenticatedGetRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
       ApiId: !Ref SecretSantaHttpApi
-      RouteKey: ANY /{proxy+}
+      RouteKey: GET /{proxy+}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+      Target: !Sub integrations/${LambdaIntegration}
+
+  AuthenticatedPostRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      RouteKey: POST /{proxy+}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+      Target: !Sub integrations/${LambdaIntegration}
+
+  AuthenticatedPutRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      RouteKey: PUT /{proxy+}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+      Target: !Sub integrations/${LambdaIntegration}
+
+  AuthenticatedPatchRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      RouteKey: PATCH /{proxy+}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+      Target: !Sub integrations/${LambdaIntegration}
+
+  AuthenticatedDeleteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref SecretSantaHttpApi
+      RouteKey: DELETE /{proxy+}
       AuthorizationType: JWT
       AuthorizerId: !Ref CognitoAuthorizer
       Target: !Sub integrations/${LambdaIntegration}
@@ -152,6 +194,25 @@ Resources:
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${SecretSantaHttpApi}/*/*
 
+  ScheduledReminderRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: SecretSantaDailyReminders
+      Description: Triggers internal reminder processing on SecretSantaAPI via sparse GSI2 without exposing emails over HTTP.
+      ScheduleExpression: rate(1 day)
+      State: ENABLED
+      Targets:
+        - Id: SecretSantaReminderTarget
+          Arn: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ExistingLambdaName}
+
+  ScheduledReminderInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ExistingLambdaName
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduledReminderRule.Arn
+
 Outputs:
   ApiEndpoint:
     Value: !GetAtt SecretSantaHttpApi.ApiEndpoint
@@ -159,3 +220,9 @@ Outputs:
     Value: !Ref SecretSantaUserPool
   UserPoolClientId:
     Value: !Ref SecretSantaUserPoolClient
+  LambdaFunctionName:
+    Value: !Ref ExistingLambdaName
+  LambdaHandler:
+    Value: lambda_function.lambda_handler
+  DynamoDBTableName:
+    Value: !Ref ExistingTableName

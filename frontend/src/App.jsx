@@ -111,10 +111,24 @@ async function resolveAutoJoin(currentUser, inviteCode) {
 }
 
 function MainShell() {
-  const { user, signIn, signOut, sessionExpiredMsg } = useAuth();
+  const {
+    user,
+    isCognitoMode,
+    pendingVerification,
+    sessionExpiredMsg,
+    signIn,
+    signUp,
+    confirmVerification,
+    resendVerificationCode,
+    cancelVerification,
+    signOut,
+  } = useAuth();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [verificationCode, setVerificationCode] = useState("");
+  const [verificationNotice, setVerificationNotice] = useState("");
+  const [canOfferSignUp, setCanOfferSignUp] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState("");
   const [authField, setAuthField] = useState("");
@@ -360,7 +374,115 @@ function MainShell() {
                 className="animate-fade-up rounded-3xl border border-[#E5DEC9] bg-white p-6 shadow-xl sm:p-7 lg:col-span-5"
                 style={{ animationDelay: "90ms" }}
               >
+                {pendingVerification ? (
+                  <form
+                    className="space-y-3.5"
+                    noValidate
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (authBusy) return;
+                      const cleanCode = verificationCode.trim();
+                      if (!cleanCode) {
+                        setAuthError("Please enter the 6-digit verification code sent to your email.");
+                        setAuthField("code");
+                        return;
+                      }
+                      setAuthError("");
+                      setAuthField("");
+                      setAuthBusy(true);
+                      try {
+                        await confirmVerification({ code: cleanCode, password });
+                        setPassword("");
+                        setVerificationCode("");
+                        setVerificationNotice("");
+                      } catch (err) {
+                        setAuthError(err.message || "Could not verify code.");
+                        setAuthField("code");
+                      } finally {
+                        setAuthBusy(false);
+                      }
+                    }}
+                  >
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-[#9F1239]">Verify Your Email</p>
+                      <h2 className="mt-1 text-xl font-bold text-[#0F3D2E]">Check your inbox</h2>
+                      <p className="mt-1 text-sm text-[#4A5D55]">
+                        We sent a 6-digit code to <strong>{pendingVerification.email}</strong>.
+                      </p>
+                    </div>
 
+                    <div>
+                      <label htmlFor="verify-code" className="sr-only">
+                        Verification Code
+                      </label>
+                      <input
+                        id="verify-code"
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        placeholder="Enter 6-digit verification code"
+                        value={verificationCode}
+                        onChange={(e) => {
+                          setVerificationCode(e.target.value);
+                          if (authError) {
+                            setAuthError("");
+                            setAuthField("");
+                          }
+                        }}
+                        className="w-full rounded-xl border border-[#D8CEB8] bg-[#FBF8F2] px-4 py-3 text-sm tracking-widest text-[#172621] transition placeholder:tracking-normal placeholder:text-[#6B7D75] focus:border-[#0F3D2E] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0F3D2E]/20"
+                        required
+                      />
+                      {authError && (
+                        <p role="alert" className="mt-1 pl-1 text-xs font-medium text-[#9F1239]">
+                          *{authError}
+                        </p>
+                      )}
+                      {verificationNotice && !authError && (
+                        <p role="status" className="mt-1 pl-1 text-xs font-medium text-[#065F46]">
+                          {verificationNotice}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={authBusy}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#9F1239] py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-[#881337] disabled:opacity-60"
+                    >
+                      {authBusy ? "Verifying..." : "Verify & Sign In →"}
+                    </button>
+
+                    <div className="flex items-center justify-between pt-1 text-xs font-semibold">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setAuthError("");
+                          try {
+                            await resendVerificationCode();
+                            setVerificationNotice("New verification code sent.");
+                          } catch (err) {
+                            setAuthError(err.message || "Could not resend code.");
+                          }
+                        }}
+                        className="text-[#0F3D2E] hover:underline"
+                      >
+                        Resend code
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthError("");
+                          setVerificationNotice("");
+                          setVerificationCode("");
+                          cancelVerification();
+                        }}
+                        className="text-[#6B7D75] hover:text-[#172621] hover:underline"
+                      >
+                        ← Back
+                      </button>
+                    </div>
+                  </form>
+                ) : (
                 <form
                   className="space-y-3.5"
                   noValidate
@@ -389,14 +511,20 @@ function MainShell() {
                     }
                     setAuthError("");
                     setAuthField("");
+                    setCanOfferSignUp(false);
                     setAuthBusy(true);
                     try {
-                      await signIn({ name: cleanName, email: cleanEmail, password });
-                      setPassword("");
+                      const result = await signIn({ name: cleanName, email: cleanEmail, password });
+                      if (!result?.confirmationRequired) {
+                        setPassword("");
+                      }
                     } catch (err) {
                       const msg = err.message || "Could not sign in.";
                       setAuthError(msg);
                       setAuthField(msg.toLowerCase().includes("password") ? "password" : "general");
+                      if (isCognitoMode && err?.code === "NotAuthorizedException") {
+                        setCanOfferSignUp(true);
+                      }
                     } finally {
                       setAuthBusy(false);
                     }
@@ -417,6 +545,7 @@ function MainShell() {
                         if (authError) {
                           setAuthError("");
                           setAuthField("");
+                          setCanOfferSignUp(false);
                         }
                       }}
                       aria-invalid={Boolean(authError && authField === "name")}
@@ -445,6 +574,7 @@ function MainShell() {
                         if (authError) {
                           setAuthError("");
                           setAuthField("");
+                          setCanOfferSignUp(false);
                         }
                       }}
                       aria-invalid={Boolean(authError && authField === "email")}
@@ -474,6 +604,7 @@ function MainShell() {
                           if (authError) {
                             setAuthError("");
                             setAuthField("");
+                            setCanOfferSignUp(false);
                           }
                         }}
                         aria-invalid={Boolean(authError && authField === "password")}
@@ -493,6 +624,36 @@ function MainShell() {
                       <p role="alert" className="mt-1 pl-1 text-xs font-medium text-[#9F1239]">
                         *{authError}
                       </p>
+                    )}
+                    {canOfferSignUp && (
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={async () => {
+                          setAuthError("");
+                          setAuthField("");
+                          setCanOfferSignUp(false);
+                          setAuthBusy(true);
+                          try {
+                            const res = await signUp({
+                              name: name.trim(),
+                              email: email.trim(),
+                              password,
+                            });
+                            if (!res?.confirmationRequired) {
+                              setPassword("");
+                            }
+                          } catch (err) {
+                            setAuthError(err.message || "Could not create account.");
+                            setAuthField("general");
+                          } finally {
+                            setAuthBusy(false);
+                          }
+                        }}
+                        className="mt-1 pl-1 text-xs font-semibold text-[#0F3D2E] underline hover:text-[#0B2B20]"
+                      >
+                        New to Secret Santa? Create an account with this email
+                      </button>
                     )}
                     {!authError && sessionExpiredMsg && (
                       <p role="status" className="mt-1.5 pl-1 text-xs font-medium text-[#92400E]">
@@ -536,6 +697,7 @@ function MainShell() {
                     <span>Your email stays private · Never shared.</span>
                   </p>
                 </form>
+                )}
               </div>
             </div>
           )}

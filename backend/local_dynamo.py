@@ -39,7 +39,7 @@ def _apply_update_expression(
     names: dict[str, str] | None,
     values: dict[str, Any],
 ) -> dict[str, Any]:
-    """Applies DynamoDB SET clauses (including `attr + :one` and `list_append(if_not_exists(...), :val)`)."""
+    """Applies DynamoDB SET and REMOVE clauses (including `attr + :one` and `list_append(...)`)."""
     updated = copy.deepcopy(item)
     name_map = names or {}
 
@@ -47,35 +47,55 @@ def _apply_update_expression(
         token = token.strip()
         return name_map.get(token, token)
 
-    if not expr.strip().upper().startswith("SET "):
+    stripped = expr.strip()
+    # Support optional `SET ...` followed by optional `REMOVE ...`, or standalone `REMOVE ...`.
+    remove_part = ""
+    set_part = ""
+    upper = stripped.upper()
+    if upper.startswith("SET "):
+        rem_match = re.search(r"\s+REMOVE\s+", stripped, re.IGNORECASE)
+        if rem_match:
+            set_part = stripped[4 : rem_match.start()].strip()
+            remove_part = stripped[rem_match.end() :].strip()
+        else:
+            set_part = stripped[4:].strip()
+    elif upper.startswith("REMOVE "):
+        remove_part = stripped[7:].strip()
+    else:
         raise NotImplementedError(f"Unsupported UpdateExpression: {expr}")
 
-    clauses = _split_top_level_commas(expr.strip()[4:])
-    for raw_clause in clauses:
-        left, right = raw_clause.split("=", 1)
-        attr_name = resolve_name(left)
-        rhs = right.strip()
+    if set_part:
+        clauses = _split_top_level_commas(set_part)
+        for raw_clause in clauses:
+            left, right = raw_clause.split("=", 1)
+            attr_name = resolve_name(left)
+            rhs = right.strip()
 
-        plus_match = re.match(r"^([#\w]+)\s*\+\s*(:\w+)$", rhs)
-        append_match = re.match(
-            r"^list_append\(\s*if_not_exists\(\s*([#\w]+)\s*,\s*(:\w+)\s*\)\s*,\s*(:\w+)\s*\)$",
-            rhs,
-        )
-        if append_match:
-            target_attr = resolve_name(append_match.group(1))
-            default_list = list(values[append_match.group(2)])
-            extra_list = list(values[append_match.group(3)])
-            base_list = list(updated.get(target_attr, default_list))
-            base_list.extend(extra_list)
-            updated[attr_name] = base_list
-        elif plus_match:
-            base_attr = resolve_name(plus_match.group(1))
-            delta = values[plus_match.group(2)]
-            updated[attr_name] = int(updated.get(base_attr, 0)) + int(delta)
-        elif rhs in values:
-            updated[attr_name] = copy.deepcopy(values[rhs])
-        else:
-            raise NotImplementedError(f"Unsupported SET RHS: {rhs}")
+            plus_match = re.match(r"^([#\w]+)\s*\+\s*(:\w+)$", rhs)
+            append_match = re.match(
+                r"^list_append\(\s*if_not_exists\(\s*([#\w]+)\s*,\s*(:\w+)\s*\)\s*,\s*(:\w+)\s*\)$",
+                rhs,
+            )
+            if append_match:
+                target_attr = resolve_name(append_match.group(1))
+                default_list = list(values[append_match.group(2)])
+                extra_list = list(values[append_match.group(3)])
+                base_list = list(updated.get(target_attr, default_list))
+                base_list.extend(extra_list)
+                updated[attr_name] = base_list
+            elif plus_match:
+                base_attr = resolve_name(plus_match.group(1))
+                delta = values[plus_match.group(2)]
+                updated[attr_name] = int(updated.get(base_attr, 0)) + int(delta)
+            elif rhs in values:
+                updated[attr_name] = copy.deepcopy(values[rhs])
+            else:
+                raise NotImplementedError(f"Unsupported SET RHS: {rhs}")
+
+    if remove_part:
+        for raw_attr in _split_top_level_commas(remove_part):
+            attr_name = resolve_name(raw_attr)
+            updated.pop(attr_name, None)
 
     return updated
 
@@ -113,8 +133,9 @@ def _check_condition(
 class InMemoryDynamoDB:
     """In-memory DynamoDB Table + Client stub supporting Base, GSI1, GSI2, and TransactWriteItems."""
 
-    def __init__(self) -> None:
+    def __init__(self, page_size: int | None = None) -> None:
         self.items: dict[tuple[str, str], dict[str, Any]] = {}
+        self.page_size = page_size
 
     def Table(self, _name: str) -> "InMemoryDynamoDB":
         return self
@@ -166,10 +187,22 @@ class InMemoryDynamoDB:
             for item in self.items.values()
             if self._matches_key_expr(item, expr, index_name)
         ]
-        limit = kwargs.get("Limit")
-        if limit is not None:
-            matches = matches[:limit]
-        return {"Items": matches}
+        matches.sort(key=lambda it: (it["PK"], it["SK"]))
+        start_idx = 0
+        excl_start = kwargs.get("ExclusiveStartKey")
+        if excl_start is not None:
+            start_idx = int(excl_start.get("_offset", 0))
+        effective_limit = kwargs.get("Limit")
+        if self.page_size is not None and (effective_limit is None or self.page_size < effective_limit):
+            effective_limit = self.page_size
+        if effective_limit is not None:
+            end_idx = start_idx + effective_limit
+            page = matches[start_idx:end_idx]
+            resp: dict[str, Any] = {"Items": page}
+            if end_idx < len(matches):
+                resp["LastEvaluatedKey"] = {"_offset": end_idx}
+            return resp
+        return {"Items": matches[start_idx:]}
 
     def _matches_key_expr(self, item: dict[str, Any], expr: Any, index_name: str | None) -> bool:
         op = expr.expression_operator
@@ -197,11 +230,15 @@ class InMemoryDynamoDB:
                 f"DynamoDB TransactWriteItems supports at most 100 items per call (got {len(TransactItems)})."
             )
         staged = copy.deepcopy(self.items)
+        seen_keys: set[tuple[str, str]] = set()
         for entry in TransactItems:
             if "Put" in entry:
                 put = entry["Put"]
                 raw = _deserialize_item(put["Item"])
                 key = (raw["PK"], raw["SK"])
+                if key in seen_keys:
+                    raise ConflictError(f"Transaction request cannot include multiple operations on one item: {key}")
+                seen_keys.add(key)
                 _check_condition(
                     staged.get(key),
                     put.get("ConditionExpression", ""),
@@ -211,11 +248,18 @@ class InMemoryDynamoDB:
                 staged[key] = raw
             elif "Delete" in entry:
                 key_map = _deserialize_item(entry["Delete"]["Key"])
-                staged.pop((key_map["PK"], key_map["SK"]), None)
+                key = (key_map["PK"], key_map["SK"])
+                if key in seen_keys:
+                    raise ConflictError(f"Transaction request cannot include multiple operations on one item: {key}")
+                seen_keys.add(key)
+                staged.pop(key, None)
             elif "Update" in entry:
                 upd = entry["Update"]
                 key_map = _deserialize_item(upd["Key"])
                 key = (key_map["PK"], key_map["SK"])
+                if key in seen_keys:
+                    raise ConflictError(f"Transaction request cannot include multiple operations on one item: {key}")
+                seen_keys.add(key)
                 vals = _deserialize_item(upd.get("ExpressionAttributeValues", {}))
                 names = upd.get("ExpressionAttributeNames")
                 existing = staged.get(key)

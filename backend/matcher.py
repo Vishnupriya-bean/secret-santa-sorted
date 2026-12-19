@@ -121,6 +121,7 @@ def _find_perfect_matching(
     from collections import deque
 
     match_receiver_to_giver: dict[str, str] = {}
+    match_giver_to_receiver: dict[str, str] = {}
     ordered_givers = sorted(givers, key=lambda g: len(adj[g]))
 
     for start_g in ordered_givers:
@@ -152,14 +153,14 @@ def _find_perfect_matching(
         cur_r: str | None = found_r
         while cur_r is not None:
             g = parent_r[cur_r]
-            prev_r = next((rec for rec, gv in match_receiver_to_giver.items() if gv == g), None)
+            prev_r = match_giver_to_receiver.get(g)
             match_receiver_to_giver[cur_r] = g
+            match_giver_to_receiver[g] = cur_r
             if g == start_g:
                 break
             cur_r = prev_r
 
-    giver_to_receiver = {g: r for r, g in match_receiver_to_giver.items()}
-    return giver_to_receiver, None, set(), set()
+    return match_giver_to_receiver, None, set(), set()
 
 
 def generate_draw(

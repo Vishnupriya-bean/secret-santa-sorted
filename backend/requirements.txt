@@ -1,2 +1,4 @@
+# boto3 is preinstalled in AWS Lambda Python runtimes (excluded from Lambda zip).
 boto3>=1.35.0
+# Local testing only (excluded from Lambda production zip).
 pytest>=8.3.0

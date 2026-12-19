@@ -81,3 +81,43 @@ def test_anonymous_request_returns_401(base_url: str):
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         urllib.request.urlopen(req)
     assert exc_info.value.code == 401
+
+
+def test_http_options_preflight_and_error_cors_headers(base_url: str):
+    # Allowed local frontend origin passes preflight without auth headers
+    status, body, headers = _request(
+        f"{base_url}/groups",
+        method="OPTIONS",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,authorization",
+        },
+    )
+    assert status == 204
+    assert body == {}
+    assert headers.get("Access-Control-Allow-Origin") == "http://localhost:5173"
+    assert headers.get("Access-Control-Allow-Headers") == "Content-Type,Authorization"
+    assert "PATCH" in (headers.get("Access-Control-Allow-Methods") or "")
+
+    # Untrusted origin is rejected cleanly without Access-Control-Allow-Origin
+    bad_req = urllib.request.Request(
+        f"{base_url}/groups",
+        method="OPTIONS",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as bad_preflight:
+        urllib.request.urlopen(bad_req)
+    assert bad_preflight.value.code == 403
+    assert bad_preflight.value.headers.get("Access-Control-Allow-Origin") is None
+
+    # Error response (401) for allowed origin retains CORS header so frontend can read error JSON
+    unauth_req = urllib.request.Request(
+        f"{base_url}/me",
+        method="GET",
+        headers={"Origin": "http://localhost:5173", "X-Dev-Anonymous": "1"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as err_resp:
+        urllib.request.urlopen(unauth_req)
+    assert err_resp.value.code == 401
+    assert err_resp.value.headers.get("Access-Control-Allow-Origin") == "http://localhost:5173"

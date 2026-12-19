@@ -110,5 +110,14 @@ npm --prefix frontend run build
 ## Deployment Overview
 
 1. **Database Indexes:** Run `scripts/setup_db.py` with your AWS CLI profile to ensure `GSI1` and sparse `GSI2` exist on the `SecretSanta` DynamoDB table.
-2. **Backend Infrastructure:** Deploy `infra/template.yaml` via AWS SAM / CloudFormation to provision the Cognito User Pool (6-character minimum password policy), HTTP API Gateway + JWT authorizer, and least-privilege IAM permissions on `SecretSantaAPI`, then package `backend/*.py` into `SecretSantaAPI`.
-3. **Frontend Hosting (AWS Amplify):** Connect this repository to AWS Amplify with `frontend` as the app root (`npm run build`, output directory `dist`) and configure `VITE_API_URL` (plus Cognito variables from `frontend/.env.example`) in Amplify environment variables.
+2. **Lambda Packaging & Stack Deployment:** Build and verify the production Lambda zip (`scripts/package_lambda.py`), preview the full deployment with `scripts/deploy_aws.py --allowed-origin https://<branch>.<appId>.amplifyapp.com` (dry-run by default; pass `--execute` only when ready to deploy `SecretSantaAPI` code, env vars `TABLE_NAME` / `ALLOWED_ORIGIN` / `CORS_MANAGED_BY_APIGW`, and `infra/template.yaml`).
+3. **Frontend Hosting (AWS Amplify):**
+   - In the **AWS Amplify** console (`ap-south-1` Mumbai, since Amplify Hosting is not available in `ap-south-2`), choose **Create new app** and connect your **GitHub** repository and branch.
+   - Amplify automatically detects [`amplify.yml`](amplify.yml) at the repository root (`appRoot: frontend`, build command `npm run build`, output directory `dist`).
+   - Add the 4 environment variables from [`frontend/.env.example`](frontend/.env.example) in **Hosting -> Environment variables** using the outputs from the backend CloudFormation stack:
+     - `VITE_API_URL`: `ApiEndpoint` output from `infra/template.yaml` (no trailing slash)
+     - `VITE_COGNITO_REGION`: AWS region of the Cognito User Pool (e.g. `ap-south-2`)
+     - `VITE_COGNITO_USER_POOL_ID`: `UserPoolId` output from `infra/template.yaml`
+     - `VITE_COGNITO_CLIENT_ID`: `UserPoolClientId` output from `infra/template.yaml`
+   - Under **Hosting -> Rewrites and redirects**, add the SPA rewrite rule from [`infra/amplify-rewrites.json`](infra/amplify-rewrites.json) (rewrite non-file routes to `/index.html` with status `200 (Rewrite)`) so refreshes on `/groups/<id>`, `/wishlists`, `/profile`, and `/about` work cleanly.
+   - Once Amplify assigns your `https://<branch>.<appId>.amplifyapp.com` origin, pass that exact origin (without a trailing slash) as `AllowedOrigin` to `scripts/deploy_aws.py` so API Gateway and Lambda CORS allow your live frontend.

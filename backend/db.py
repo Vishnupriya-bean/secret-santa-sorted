@@ -104,6 +104,10 @@ def _generate_parcel_code() -> str:
     return f"PKG-{secrets.token_hex(2).upper()}"
 
 
+def _short_id(value: str) -> str:
+    return hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+
+
 def _generate_alias() -> str:
     return f"{secrets.choice(_ADJECTIVES)} {secrets.choice(_NOUNS)}"
 
@@ -160,6 +164,22 @@ class SecretSantaRepository:
         self._resource = dynamodb_resource or boto3.resource("dynamodb")
         self._table = self._resource.Table(self.table_name)
         self._client = dynamodb_client or self._resource.meta.client
+
+    def _query_all(self, **kwargs: Any) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        query_kwargs = dict(kwargs)
+        while True:
+            resp = self._table.query(**query_kwargs)
+            items.extend(resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        return items
+
+    def _transact_batches(self, ops: list[dict[str, Any]], batch_size: int = 100) -> None:
+        for idx in range(0, len(ops), batch_size):
+            self._client.transact_write_items(TransactItems=ops[idx : idx + batch_size])
 
     # ------------------------------------------------------------------
     # Users & Wishlists
@@ -294,22 +314,22 @@ class SecretSantaRepository:
         return _from_dynamo_value(record)
 
     def list_user_wishlists(self, user_id: str) -> list[dict[str, Any]]:
-        resp = self._table.query(
+        items = self._query_all(
             KeyConditionExpression=Key("PK").eq(pk_user(user_id)) & Key("SK").begins_with("WISHLIST#")
         )
-        return _from_dynamo_value(resp.get("Items", []))
+        return _from_dynamo_value(items)
 
     def delete_wishlist(self, user_id: str, wishlist_id: str) -> None:
         self._table.delete_item(Key={"PK": pk_user(user_id), "SK": sk_wishlist(wishlist_id)})
 
     def list_user_groups(self, user_id: str) -> list[dict[str, Any]]:
-        resp = self._table.query(
+        items = self._query_all(
             IndexName="GSI1",
             KeyConditionExpression=Key("GSI1PK").eq(pk_user(user_id)) & Key("GSI1SK").begins_with("GROUP#"),
         )
         return [
             _from_dynamo_value(item)
-            for item in resp.get("Items", [])
+            for item in items
             if item.get("status") == MemberStatus.ACTIVE
         ]
 
@@ -457,14 +477,19 @@ class SecretSantaRepository:
         ]
 
         # Carry over last year's pairings as LAST_YEAR blocks if previous_group_id is linked.
+        block_ops: list[dict[str, Any]] = []
+        written_block_keys: list[dict[str, str]] = []
         if previous_group_id:
             prev_bundle = self.get_group_bundle(previous_group_id, consistent_read=False)
+            if prev_bundle["meta"]["organizerUserId"] != organizer_user_id:
+                raise ForbiddenError("Only the organizer of the previous exchange can import last year's exclusions.")
             for assign in prev_bundle["assignments"]:
                 giver_id = assign["giverUserId"]
                 receiver_id = assign["receiverUserId"]
+                sk_b = sk_block(giver_id, receiver_id, BlockType.LAST_YEAR)
                 block_item = {
                     "PK": pk_group(gid),
-                    "SK": sk_block(giver_id, receiver_id, BlockType.LAST_YEAR),
+                    "SK": sk_b,
                     "entityType": "BLOCK",
                     "groupId": gid,
                     "giverUserId": giver_id,
@@ -474,9 +499,31 @@ class SecretSantaRepository:
                     "reason": f"Matched in {prev_bundle['meta'].get('year', 'previous')} exchange",
                     "createdAt": now,
                 }
-                tx_items.append({"Put": {"TableName": self.table_name, "Item": _serialize_item(block_item)}})
+                block_ops.append({"Put": {"TableName": self.table_name, "Item": _serialize_item(block_item)}})
+                written_block_keys.append({"PK": pk_group(gid), "SK": sk_b})
 
-        self._client.transact_write_items(TransactItems=tx_items)
+        if len(tx_items) + len(block_ops) <= 100:
+            self._client.transact_write_items(TransactItems=tx_items + block_ops)
+            return _from_dynamo_value(meta)
+
+        first_slice = 100 - len(tx_items)
+        self._client.transact_write_items(TransactItems=tx_items + block_ops[:first_slice])
+        committed_blocks = list(written_block_keys[:first_slice])
+        try:
+            for idx in range(first_slice, len(block_ops), 100):
+                batch = block_ops[idx : idx + 100]
+                self._client.transact_write_items(TransactItems=batch)
+                committed_blocks.extend(written_block_keys[idx : idx + 100])
+        except Exception:
+            rollback_deletes = [
+                {"Delete": {"TableName": self.table_name, "Key": _serialize_item(k)}}
+                for k in ([{"PK": pk_group(gid), "SK": sk_meta()}, {"PK": pk_group(gid), "SK": sk_member(organizer_user_id)}] + committed_blocks)
+            ]
+            try:
+                self._transact_batches(rollback_deletes, batch_size=100)
+            except Exception:
+                pass
+            raise
         return _from_dynamo_value(meta)
 
     def get_group_by_invite_code(self, invite_code: str) -> dict[str, Any]:
@@ -492,18 +539,10 @@ class SecretSantaRepository:
 
     def get_group_bundle(self, group_id: str, consistent_read: bool = True) -> dict[str, Any]:
         """Reads all items for a single exchange in one Query and partitions them by SK prefix."""
-        items: list[dict[str, Any]] = []
-        kwargs: dict[str, Any] = {
-            "KeyConditionExpression": Key("PK").eq(pk_group(group_id)),
-            "ConsistentRead": consistent_read,
-        }
-        while True:
-            resp = self._table.query(**kwargs)
-            items.extend(resp.get("Items", []))
-            last_key = resp.get("LastEvaluatedKey")
-            if not last_key:
-                break
-            kwargs["ExclusiveStartKey"] = last_key
+        items = self._query_all(
+            KeyConditionExpression=Key("PK").eq(pk_group(group_id)),
+            ConsistentRead=consistent_read,
+        )
 
         bundle: dict[str, Any] = {
             "meta": None,
@@ -670,11 +709,21 @@ class SecretSantaRepository:
                 "Update": {
                     "TableName": self.table_name,
                     "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_meta()}),
-                    "UpdateExpression": "SET drawRound = :round, version = version + :one",
+                    "UpdateExpression": (
+                        "SET drawRound = :round, version = version + :one, "
+                        "GSI2PK = :g2pk, GSI2SK = :g2sk"
+                    ),
                     "ConditionExpression": "version = :v AND #status = :drawn",
                     "ExpressionAttributeNames": {"#status": "status"},
                     "ExpressionAttributeValues": _serialize_item(
-                        {":round": new_round, ":one": 1, ":v": int(meta["version"]), ":drawn": str(GroupStatus.DRAWN)}
+                        {
+                            ":round": new_round,
+                            ":one": 1,
+                            ":v": int(meta["version"]),
+                            ":drawn": str(GroupStatus.DRAWN),
+                            ":g2pk": gsi2_reminder_pk(),
+                            ":g2sk": gsi2_reminder_sk(meta["sendByDate"], group_id),
+                        }
                     ),
                 }
             },
@@ -704,7 +753,7 @@ class SecretSantaRepository:
                     "Item": _serialize_item(
                         {
                             "PK": pk_group(group_id),
-                            "SK": sk_event(now, f"lj-{new_id[:6]}"),
+                            "SK": sk_event(now, f"lj-{_short_id(new_id)}"),
                             "entityType": "EVENT",
                             "groupId": group_id,
                             "eventType": "REASSIGNED",
@@ -916,8 +965,22 @@ class SecretSantaRepository:
         btype = str(BlockType(block_type))
         if btype == BlockType.ORGANIZER and caller_user_id != meta["organizerUserId"]:
             raise ForbiddenError("Only the organizer can remove organizer exclusions.")
-        if btype == BlockType.PERSONAL and caller_user_id not in (giver_user_id, meta["organizerUserId"]):
-            raise ForbiddenError("You can only remove your own personal block.")
+        if btype == BlockType.LAST_YEAR and caller_user_id != meta["organizerUserId"]:
+            raise ForbiddenError("Only the organizer can remove last-year exclusions.")
+        if btype == BlockType.PERSONAL:
+            existing_block = next(
+                (
+                    b
+                    for b in bundle["blocks"]
+                    if b["blockType"] == BlockType.PERSONAL
+                    and b["giverUserId"] == giver_user_id
+                    and b["receiverUserId"] == receiver_user_id
+                ),
+                None,
+            )
+            initiator = (existing_block or {}).get("initiatedBy") or giver_user_id
+            if caller_user_id not in (initiator, meta["organizerUserId"]):
+                raise ForbiddenError("You can only remove your own personal block.")
 
         self._client.transact_write_items(
             TransactItems=[
@@ -991,22 +1054,77 @@ class SecretSantaRepository:
                 "blockingMembers": exc.blocking_members,
             }
 
+    def _recover_stale_draw(
+        self,
+        group_id: str,
+        meta: dict[str, Any],
+        bundle: dict[str, Any],
+        stale_after_seconds: int = 60,
+    ) -> dict[str, Any]:
+        """Unlocks a stale DRAWING group after an unexpected Lambda crash and cleans partial ASSIGN items."""
+        started_raw = str(meta.get("drawingStartedAt") or "")
+        is_stale = True
+        if started_raw:
+            try:
+                started_dt = datetime.fromisoformat(started_raw)
+                age = (datetime.now(timezone.utc) - started_dt).total_seconds()
+                is_stale = age >= stale_after_seconds
+            except ValueError:
+                is_stale = True
+        if not is_stale:
+            raise ConflictError("A draw is currently in progress. Please wait a moment and try again.")
+
+        delete_ops = [
+            {
+                "Delete": {
+                    "TableName": self.table_name,
+                    "Key": _serialize_item({"PK": pk_group(group_id), "SK": assign["SK"]}),
+                }
+            }
+            for assign in bundle["assignments"]
+        ]
+        if delete_ops:
+            self._transact_batches(delete_ops, batch_size=100)
+
+        self._table.update_item(
+            Key={"PK": pk_group(group_id), "SK": sk_meta()},
+            UpdateExpression="SET #status = :open, version = version + :one REMOVE drawingStartedAt",
+            ConditionExpression="version = :v AND #status = :drawing",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":open": str(GroupStatus.OPEN),
+                ":drawing": str(GroupStatus.DRAWING),
+                ":one": 1,
+                ":v": int(meta["version"]),
+            },
+        )
+        return self.get_group_bundle(group_id, consistent_read=True)
+
     def run_draw(self, group_id: str, organizer_user_id: str, seed: int | None = None) -> dict[str, Any]:
         bundle = self.get_group_bundle(group_id, consistent_read=True)
         meta = bundle["meta"]
         if organizer_user_id != meta["organizerUserId"]:
             raise ForbiddenError("Only the group organizer can start the Secret Santa draw.")
+        if meta["status"] == GroupStatus.DRAWING:
+            bundle = self._recover_stale_draw(group_id, meta, bundle)
+            meta = bundle["meta"]
         if meta["status"] != GroupStatus.OPEN:
             raise ConflictError("The draw has already been completed for this group.")
 
         member_ids, member_names, blocks = self._build_draw_inputs(bundle)
         assignments_map = generate_draw(member_ids, blocks, member_names=member_names, seed=seed)
+        prior_seen_by_giver = {
+            m["userId"]: list(m.get("seenReceiverIds", []))
+            for m in bundle["members"]
+            if m["userId"] in assignments_map
+        }
         self.commit_draw(
             group_id=group_id,
             assignments_map=assignments_map,
             expected_version=int(meta["version"]),
             send_by_date=meta["sendByDate"],
             group_name=meta["groupName"],
+            prior_seen_by_giver=prior_seen_by_giver,
         )
         return {"status": str(GroupStatus.DRAWN), "assignedCount": len(assignments_map)}
 
@@ -1017,9 +1135,10 @@ class SecretSantaRepository:
         expected_version: int,
         send_by_date: str,
         group_name: str | None = None,
+        prior_seen_by_giver: dict[str, list[str]] | None = None,
     ) -> None:
         now = utc_now_iso()
-        member_op_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        member_op_pairs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         for giver_id, receiver_id in assignments_map.items():
             assign_item = {
                 "PK": pk_group(group_id),
@@ -1043,7 +1162,7 @@ class SecretSantaRepository:
                     "ExpressionAttributeValues": _serialize_item({":empty": [], ":rec": [receiver_id]}),
                 }
             }
-            member_op_pairs.append((put_op, upd_op))
+            member_op_pairs.append((giver_id, put_op, upd_op))
 
         event_item = {
             "PK": pk_group(group_id),
@@ -1086,55 +1205,99 @@ class SecretSantaRepository:
                 }
             }
             tx_items = [meta_update]
-            for put_op, upd_op in member_op_pairs:
+            for _gid, put_op, upd_op in member_op_pairs:
                 tx_items.extend([put_op, upd_op])
             tx_items.append(event_put)
             self._client.transact_write_items(TransactItems=tx_items)
             return
 
-        # Large groups (50+ / 100+ participants): lock META to DRAWING, write <=96-item batches, then finalize DRAWN.
+        # Large groups (50+ participants): lock META to DRAWING, write <=96-item batches, then finalize DRAWN.
         self._table.update_item(
             Key={"PK": pk_group(group_id), "SK": sk_meta()},
-            UpdateExpression="SET #status = :drawing, version = version + :one",
+            UpdateExpression="SET #status = :drawing, drawingStartedAt = :now, version = version + :one",
             ConditionExpression="version = :v AND #status = :open",
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues={
                 ":drawing": str(GroupStatus.DRAWING),
                 ":open": str(GroupStatus.OPEN),
+                ":now": now,
                 ":one": 1,
                 ":v": expected_version,
             },
         )
-        batch_size = 48  # 48 pairs = 96 transaction operations (< 100 DynamoDB hard limit)
-        for idx in range(0, len(member_op_pairs), batch_size):
-            chunk: list[dict[str, Any]] = []
-            for put_op, upd_op in member_op_pairs[idx : idx + batch_size]:
-                chunk.extend([put_op, upd_op])
-            self._client.transact_write_items(TransactItems=chunk)
+        committed_givers: list[str] = []
+        try:
+            batch_size = 48  # 48 pairs = 96 transaction operations (< 100 DynamoDB hard limit)
+            for idx in range(0, len(member_op_pairs), batch_size):
+                batch_pairs = member_op_pairs[idx : idx + batch_size]
+                chunk: list[dict[str, Any]] = []
+                for _gid, put_op, upd_op in batch_pairs:
+                    chunk.extend([put_op, upd_op])
+                self._client.transact_write_items(TransactItems=chunk)
+                committed_givers.extend(gid for gid, _p, _u in batch_pairs)
 
-        finalize_meta = {
-            "Update": {
-                "TableName": self.table_name,
-                "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_meta()}),
-                "UpdateExpression": (
-                    "SET #status = :drawn, drawRound = drawRound + :one, "
-                    "version = version + :one, GSI2PK = :g2pk, GSI2SK = :g2sk"
-                ),
-                "ConditionExpression": "version = :vLock AND #status = :drawing",
-                "ExpressionAttributeNames": {"#status": "status"},
-                "ExpressionAttributeValues": _serialize_item(
-                    {
-                        ":drawn": str(GroupStatus.DRAWN),
+            finalize_meta = {
+                "Update": {
+                    "TableName": self.table_name,
+                    "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_meta()}),
+                    "UpdateExpression": (
+                        "SET #status = :drawn, drawRound = drawRound + :one, "
+                        "version = version + :one, GSI2PK = :g2pk, GSI2SK = :g2sk "
+                        "REMOVE drawingStartedAt"
+                    ),
+                    "ConditionExpression": "version = :vLock AND #status = :drawing",
+                    "ExpressionAttributeNames": {"#status": "status"},
+                    "ExpressionAttributeValues": _serialize_item(
+                        {
+                            ":drawn": str(GroupStatus.DRAWN),
+                            ":drawing": str(GroupStatus.DRAWING),
+                            ":one": 1,
+                            ":vLock": expected_version + 1,
+                            ":g2pk": gsi2_reminder_pk(),
+                            ":g2sk": gsi2_reminder_sk(send_by_date, group_id),
+                        }
+                    ),
+                }
+            }
+            self._client.transact_write_items(TransactItems=[finalize_meta, event_put])
+        except Exception:
+            rollback_ops: list[dict[str, Any]] = []
+            for gid in committed_givers:
+                rollback_ops.append(
+                    {"Delete": {"TableName": self.table_name, "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_assign(gid)})}}
+                )
+                if prior_seen_by_giver is not None and gid in prior_seen_by_giver:
+                    rollback_ops.append(
+                        {
+                            "Update": {
+                                "TableName": self.table_name,
+                                "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_member(gid)}),
+                                "UpdateExpression": "SET seenReceiverIds = :seen",
+                                "ExpressionAttributeValues": _serialize_item({":seen": prior_seen_by_giver[gid]}),
+                            }
+                        }
+                    )
+            if rollback_ops:
+                try:
+                    self._transact_batches(rollback_ops, batch_size=96)
+                except Exception:
+                    pass
+            try:
+                self._table.update_item(
+                    Key={"PK": pk_group(group_id), "SK": sk_meta()},
+                    UpdateExpression="SET #status = :open, version = version + :one REMOVE drawingStartedAt",
+                    ConditionExpression="version = :vLock AND #status = :drawing",
+                    ExpressionAttributeNames={"#status": "status"},
+                    ExpressionAttributeValues={
+                        ":open": str(GroupStatus.OPEN),
                         ":drawing": str(GroupStatus.DRAWING),
                         ":one": 1,
                         ":vLock": expected_version + 1,
-                        ":g2pk": gsi2_reminder_pk(),
-                        ":g2sk": gsi2_reminder_sk(send_by_date, group_id),
-                    }
-                ),
-            }
-        }
-        self._client.transact_write_items(TransactItems=[finalize_meta, event_put])
+                    },
+                )
+            except Exception:
+                pass
+            raise
 
     def leave_or_remove_member(
         self,
@@ -1170,6 +1333,11 @@ class SecretSantaRepository:
         removed_by_organizer = not is_self
         new_status = MemberStatus.REMOVED if removed_by_organizer else MemberStatus.LEFT
 
+        if meta["status"] == GroupStatus.DRAWING:
+            raise ConflictError("A draw is currently in progress. Please wait a moment and try again.")
+        if meta["status"] == GroupStatus.COMPLETED:
+            raise ConflictError("This exchange has already completed.")
+
         if meta["status"] == GroupStatus.OPEN:
             self._client.transact_write_items(
                 TransactItems=[
@@ -1190,7 +1358,7 @@ class SecretSantaRepository:
                             "Item": _serialize_item(
                                 {
                                     "PK": pk_group(group_id),
-                                    "SK": sk_event(now, f"lv-{target_user_id[:6]}"),
+                                    "SK": sk_event(now, f"lv-{_short_id(target_user_id)}"),
                                     "entityType": "EVENT",
                                     "groupId": group_id,
                                     "eventType": "LEFT",
@@ -1239,6 +1407,15 @@ class SecretSantaRepository:
             seen_lists[g] = base
 
         new_round = int(meta.get("drawRound", 1)) + 1
+        prior_assignments = {a["giverUserId"]: a for a in bundle["assignments"]}
+        prior_seen_by_giver = {
+            m["userId"]: list(m.get("seenReceiverIds", []))
+            for m in bundle["members"]
+        }
+        remaining_all_sent = bool(updated_map) and all(
+            bool((prior_assignments.get(g) or {}).get("giftSent"))
+            for g in updated_map
+        )
         self.commit_dropout_repair(
             group_id=group_id,
             dropped_user_id=target_user_id,
@@ -1250,6 +1427,9 @@ class SecretSantaRepository:
             new_draw_round=new_round,
             removed_by_organizer=removed_by_organizer,
             group_name=meta["groupName"],
+            prior_assignments=prior_assignments,
+            prior_seen_by_giver=prior_seen_by_giver,
+            clear_reminder_index=remaining_all_sent,
         )
         return {
             "status": str(new_status),
@@ -1357,7 +1537,7 @@ class SecretSantaRepository:
                     "Item": _serialize_item(
                         {
                             "PK": pk_group(group_id),
-                            "SK": sk_event(now, f"ht-{target_user_id[:6]}"),
+                            "SK": sk_event(now, f"ht-{_short_id(target_user_id)}"),
                             "entityType": "EVENT",
                             "groupId": group_id,
                             "eventType": "HOST_TRANSFERRED",
@@ -1388,16 +1568,24 @@ class SecretSantaRepository:
         new_draw_round: int,
         removed_by_organizer: bool = False,
         group_name: str | None = None,
+        prior_assignments: dict[str, dict[str, Any]] | None = None,
+        prior_seen_by_giver: dict[str, list[str]] | None = None,
+        clear_reminder_index: bool = False,
     ) -> None:
         now = utc_now_iso()
         new_status = MemberStatus.REMOVED if removed_by_organizer else MemberStatus.LEFT
+        meta_update_expr = (
+            "SET drawRound = :round, version = version + :one REMOVE GSI2PK, GSI2SK"
+            if clear_reminder_index
+            else "SET drawRound = :round, version = version + :one"
+        )
 
         tx_items: list[dict[str, Any]] = [
             {
                 "Update": {
                     "TableName": self.table_name,
                     "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_meta()}),
-                    "UpdateExpression": "SET drawRound = :round, version = version + :one",
+                    "UpdateExpression": meta_update_expr,
                     "ConditionExpression": "version = :v AND #status = :drawn",
                     "ExpressionAttributeNames": {"#status": "status"},
                     "ExpressionAttributeValues": _serialize_item(
@@ -1433,7 +1621,7 @@ class SecretSantaRepository:
             },
         ]
 
-        giver_chunks: list[list[dict[str, Any]]] = []
+        giver_chunks: list[tuple[str, list[dict[str, Any]]]] = []
         for giver_id in changed_givers:
             receiver_id = updated_assignments[giver_id]
             ops = [
@@ -1461,7 +1649,7 @@ class SecretSantaRepository:
                         "Item": _serialize_item(
                             {
                                 "PK": pk_group(group_id),
-                                "SK": sk_event(now, f"r-{giver_id[:6]}"),
+                                "SK": sk_event(now, f"r-{_short_id(giver_id)}"),
                                 "entityType": "EVENT",
                                 "groupId": group_id,
                                 "eventType": "REASSIGNED",
@@ -1477,22 +1665,76 @@ class SecretSantaRepository:
                     }
                 },
             ]
-            giver_chunks.append(ops)
+            giver_chunks.append((giver_id, ops))
 
-        all_giver_ops = [op for ops in giver_chunks for op in ops]
+        all_giver_ops = [op for _gid, ops in giver_chunks for op in ops]
         if len(tx_items) + len(all_giver_ops) <= 100:
             self._client.transact_write_items(TransactItems=tx_items + all_giver_ops)
             return
 
         # Commit header lock + dropped member/assignment first, then batches of 30 givers (90 ops <= 100).
         self._client.transact_write_items(TransactItems=tx_items)
-        for idx in range(0, len(giver_chunks), 30):
-            batch = [op for ops in giver_chunks[idx : idx + 30] for op in ops]
-            self._client.transact_write_items(TransactItems=batch)
+        committed_givers: list[str] = []
+        try:
+            for idx in range(0, len(giver_chunks), 30):
+                batch_entries = giver_chunks[idx : idx + 30]
+                batch = [op for _gid, ops in batch_entries for op in ops]
+                self._client.transact_write_items(TransactItems=batch)
+                committed_givers.extend(gid for gid, _ops in batch_entries)
+        except Exception:
+            rollback_ops: list[dict[str, Any]] = [
+                {
+                    "Update": {
+                        "TableName": self.table_name,
+                        "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_meta()}),
+                        "UpdateExpression": "SET drawRound = :oldRound, version = version + :one",
+                        "ExpressionAttributeValues": _serialize_item(
+                            {":oldRound": max(1, new_draw_round - 1), ":one": 1}
+                        ),
+                    }
+                },
+                {
+                    "Update": {
+                        "TableName": self.table_name,
+                        "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_member(dropped_user_id)}),
+                        "UpdateExpression": "SET #status = :active, leaveReason = :empty, leftAt = :empty",
+                        "ExpressionAttributeNames": {"#status": "status"},
+                        "ExpressionAttributeValues": _serialize_item(
+                            {":active": str(MemberStatus.ACTIVE), ":empty": ""}
+                        ),
+                    }
+                },
+            ]
+            if prior_assignments and dropped_user_id in prior_assignments:
+                rollback_ops.append(
+                    {"Put": {"TableName": self.table_name, "Item": _serialize_item(prior_assignments[dropped_user_id])}}
+                )
+            for gid in committed_givers:
+                if prior_assignments and gid in prior_assignments:
+                    rollback_ops.append(
+                        {"Put": {"TableName": self.table_name, "Item": _serialize_item(prior_assignments[gid])}}
+                    )
+                if prior_seen_by_giver and gid in prior_seen_by_giver:
+                    rollback_ops.append(
+                        {
+                            "Update": {
+                                "TableName": self.table_name,
+                                "Key": _serialize_item({"PK": pk_group(group_id), "SK": sk_member(gid)}),
+                                "UpdateExpression": "SET seenReceiverIds = :seen",
+                                "ExpressionAttributeValues": _serialize_item({":seen": prior_seen_by_giver[gid]}),
+                            }
+                        }
+                    )
+            try:
+                self._transact_batches(rollback_ops, batch_size=90)
+            except Exception:
+                pass
+            raise
 
     def mark_gift_sent(self, group_id: str, giver_user_id: str, sent: bool = True) -> dict[str, Any]:
         bundle = self.get_group_bundle(group_id, consistent_read=True)
-        if bundle["meta"]["status"] != GroupStatus.DRAWN:
+        meta = bundle["meta"]
+        if meta["status"] != GroupStatus.DRAWN:
             raise ConflictError("Gift tracking opens after the draw.")
         assign = next((a for a in bundle["assignments"] if a["giverUserId"] == giver_user_id), None)
         if not assign:
@@ -1503,6 +1745,55 @@ class SecretSantaRepository:
             Key={"PK": pk_group(group_id), "SK": sk_assign(giver_user_id)},
             UpdateExpression="SET giftSent = :sent, sentAt = :now, updatedAt = :now",
             ExpressionAttributeValues={":sent": sent, ":now": now if sent else ""},
+            ReturnValues="ALL_NEW",
+        )
+        all_sent = bool(bundle["assignments"]) and all(
+            sent if a["giverUserId"] == giver_user_id else bool(a.get("giftSent"))
+            for a in bundle["assignments"]
+        )
+        if all_sent and meta.get("GSI2PK"):
+            self._table.update_item(
+                Key={"PK": pk_group(group_id), "SK": sk_meta()},
+                UpdateExpression="REMOVE GSI2PK, GSI2SK",
+                ConditionExpression="#status = :drawn",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={":drawn": str(GroupStatus.DRAWN)},
+            )
+        elif not all_sent and not meta.get("GSI2PK"):
+            self._table.update_item(
+                Key={"PK": pk_group(group_id), "SK": sk_meta()},
+                UpdateExpression="SET GSI2PK = :g2pk, GSI2SK = :g2sk",
+                ConditionExpression="#status = :drawn",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={
+                    ":drawn": str(GroupStatus.DRAWN),
+                    ":g2pk": gsi2_reminder_pk(),
+                    ":g2sk": gsi2_reminder_sk(meta["sendByDate"], group_id),
+                },
+            )
+        return _from_dynamo_value(resp.get("Attributes", {}))
+
+    def complete_group(self, group_id: str, organizer_user_id: str) -> dict[str, Any]:
+        """Marks a DRAWN group COMPLETED and removes it from the sparse GSI2 reminder index."""
+        bundle = self.get_group_bundle(group_id, consistent_read=True)
+        meta = bundle["meta"]
+        if organizer_user_id != meta["organizerUserId"]:
+            raise ForbiddenError("Only the group Host or Organizer can complete the exchange.")
+        if meta["status"] != GroupStatus.DRAWN:
+            raise ConflictError("Only a drawn exchange can be marked completed.")
+        now = utc_now_iso()
+        resp = self._table.update_item(
+            Key={"PK": pk_group(group_id), "SK": sk_meta()},
+            UpdateExpression="SET #status = :completed, version = version + :one, completedAt = :now REMOVE GSI2PK, GSI2SK",
+            ConditionExpression="version = :v AND #status = :drawn",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":completed": str(GroupStatus.COMPLETED),
+                ":drawn": str(GroupStatus.DRAWN),
+                ":one": 1,
+                ":now": now,
+                ":v": int(meta["version"]),
+            },
             ReturnValues="ALL_NEW",
         )
         return _from_dynamo_value(resp.get("Attributes", {}))
@@ -1529,36 +1820,97 @@ class SecretSantaRepository:
             "receivedAt": attrs.get("receivedAt"),
         }
 
+    def _build_group_reminder(
+        self,
+        meta: dict[str, Any],
+        bundle: dict[str, Any],
+        include_emails: bool = False,
+    ) -> dict[str, Any] | None:
+        members_by_id = {m["userId"]: m for m in bundle["members"]}
+        unsent = []
+        for a in bundle["assignments"]:
+            if a.get("giftSent"):
+                continue
+            member = members_by_id.get(a["giverUserId"], {})
+            entry: dict[str, Any] = {
+                "userId": a["giverUserId"],
+                "displayName": member.get("displayName", a["giverUserId"]),
+            }
+            if include_emails:
+                entry["email"] = member.get("email", "")
+            unsent.append(entry)
+        if not unsent:
+            return None
+        return _from_dynamo_value(
+            {
+                "groupId": meta["groupId"],
+                "groupName": meta["groupName"],
+                "sendByDate": meta["sendByDate"],
+                "unsentMembers": unsent,
+            }
+        )
+
     def get_pending_reminders(self, now_iso: str | None = None) -> list[dict[str, Any]]:
-        """Queries sparse GSI2 for DRAWN groups whose sendByDate has passed."""
+        """Internal EventBridge query against sparse GSI2 for DRAWN groups past sendByDate."""
         cutoff = now_iso or utc_now_iso()
-        resp = self._table.query(
+        items = self._query_all(
             IndexName="GSI2",
             KeyConditionExpression=Key("GSI2PK").eq(gsi2_reminder_pk()) & Key("GSI2SK").lte(f"{cutoff}#~"),
         )
         overdue = []
-        for meta in resp.get("Items", []):
+        for meta in items:
+            if meta.get("status") != GroupStatus.DRAWN or str(meta.get("sendByDate", "")) > cutoff:
+                continue
             bundle = self.get_group_bundle(meta["groupId"], consistent_read=False)
-            members_by_id = {m["userId"]: m for m in bundle["members"]}
-            unsent = [
-                {
-                    "userId": a["giverUserId"],
-                    "displayName": members_by_id[a["giverUserId"]]["displayName"],
-                    "email": members_by_id[a["giverUserId"]]["email"],
-                }
-                for a in bundle["assignments"]
-                if not a.get("giftSent")
-            ]
-            if unsent:
-                overdue.append(
-                    {
-                        "groupId": meta["groupId"],
-                        "groupName": meta["groupName"],
-                        "sendByDate": meta["sendByDate"],
-                        "unsentMembers": unsent,
-                    }
-                )
-        return _from_dynamo_value(overdue)
+            reminder = self._build_group_reminder(meta, bundle, include_emails=True)
+            if reminder:
+                overdue.append(reminder)
+        return overdue
+
+    def get_pending_reminders_for_organizer(
+        self,
+        caller_user_id: str,
+        group_id: str | None = None,
+        now_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Organizer-scoped pending reminders for HTTP callers.
+        Enforces Host/Organizer ownership and never exposes participant emails.
+        """
+        cutoff = now_iso or utc_now_iso()
+        if group_id:
+            bundle = self.get_group_bundle(group_id, consistent_read=False)
+            meta = bundle["meta"]
+            if caller_user_id != meta["organizerUserId"]:
+                raise ForbiddenError("Only the group Host or Organizer can view pending gift reminders.")
+            if meta["status"] != GroupStatus.DRAWN or meta["sendByDate"] > cutoff:
+                return []
+            reminder = self._build_group_reminder(meta, bundle, include_emails=False)
+            return [reminder] if reminder else []
+
+        hosted_group_ids = {
+            g["groupId"]
+            for g in self.list_user_groups(caller_user_id)
+            if g.get("role") in (str(MemberRole.HOST), str(MemberRole.ORGANIZER))
+        }
+        if not hosted_group_ids:
+            raise ForbiddenError("Only group Hosts or Organizers can view pending gift reminders.")
+
+        items = self._query_all(
+            IndexName="GSI2",
+            KeyConditionExpression=Key("GSI2PK").eq(gsi2_reminder_pk()) & Key("GSI2SK").lte(f"{cutoff}#~"),
+        )
+        overdue = []
+        for meta in items:
+            if meta["groupId"] not in hosted_group_ids or meta.get("organizerUserId") != caller_user_id:
+                continue
+            if meta.get("status") != GroupStatus.DRAWN or str(meta.get("sendByDate", "")) > cutoff:
+                continue
+            bundle = self.get_group_bundle(meta["groupId"], consistent_read=False)
+            reminder = self._build_group_reminder(meta, bundle, include_emails=False)
+            if reminder:
+                overdue.append(reminder)
+        return overdue
 
     def ask_predefined_question(
         self,
@@ -1762,7 +2114,7 @@ class SecretSantaRepository:
             for b in bundle["blocks"]
             if (
                 (b["blockType"] == BlockType.PERSONAL and b.get("initiatedBy") == viewer_user_id and b["giverUserId"] == viewer_user_id)
-                or (is_organizer and b["blockType"] in (BlockType.ORGANIZER, BlockType.LAST_YEAR))
+                or (is_organizer and b["blockType"] == BlockType.ORGANIZER)
             )
         ]
 

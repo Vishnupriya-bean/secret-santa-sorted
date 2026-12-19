@@ -85,9 +85,6 @@ class LambdaLocalHandler(BaseHTTPRequestHandler):
 
         status_code = int(result.get("statusCode", 200))
         resp_headers = dict(result.get("headers", {}))
-        resp_headers["Access-Control-Allow-Headers"] = (
-            "Content-Type,Authorization,X-Dev-User-Id,X-Dev-Email,X-Dev-Name,X-Dev-Anonymous"
-        )
 
         self.send_response(status_code)
         for key, value in resp_headers.items():
@@ -108,6 +105,9 @@ class LambdaLocalHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         self._dispatch("PUT")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
 
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")

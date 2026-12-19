@@ -183,11 +183,18 @@ def test_full_user_journey_and_privacy_boundaries(api_url: str):
     assert trk_rec["received"]["giftReceived"] is True
     assert "giverUserId" not in trk_rec["received"]  # Never leaks Santa identity!
 
-    # 9. Sparse GSI2 reminder check catches unsent Santas
+    # 9. Sparse GSI2 reminder check catches unsent Santas for the organizer without leaking emails
     st, rem = _call(f"{api_url}/reminders/pending", "GET", headers=rahul)
     assert st == 200
     assert len(rem["reminders"]) == 1
     assert len(rem["reminders"][0]["unsentMembers"]) == 4
+    assert all("email" not in m for m in rem["reminders"][0]["unsentMembers"])
+
+    # Non-organizer member and stranger cannot access /reminders/pending
+    st, _ = _call(f"{api_url}/reminders/pending", "GET", headers=ananya)
+    assert st == 403
+    st, _ = _call(f"{api_url}/groups/{gid}/reminders/pending", "GET", headers=ananya)
+    assert st == 403
 
     # 10. Dropout repair + optional post-leave feedback form
     st, repaired = _call(f"{api_url}/groups/{gid}/leave", "POST", {}, meera)
@@ -566,3 +573,142 @@ def test_password_authentication_min_six_chars_no_complexity_restrictions(api_ur
     assert st == 200
     assert me["profile"]["email"] == "riya@example.com"
     assert "passwordHash" not in me["profile"]
+
+
+def test_reminders_authorization_cross_group_isolation_and_eventbridge_worker(api_url: str):
+    import lambda_function
+
+    host_a = _user_headers("u-ra-host", "HostA", "hosta@example.com")
+    member_a = _user_headers("u-ra-mem", "MemberA", "membera.secret@example.com")
+    host_b = _user_headers("u-rb-host", "HostB", "hostb@example.com")
+    member_b = _user_headers("u-rb-mem", "MemberB", "memberb.secret@example.com")
+    stranger = _user_headers("u-r-stranger", "Stranger", "stranger@example.com")
+
+    def make_overdue_group(owner_hdr, peer_hdr, title: str) -> str:
+        st, grp = _call(
+            f"{api_url}/groups",
+            "POST",
+            {
+                "groupName": title,
+                "budget": 500,
+                "currency": "INR",
+                "deliveryMode": "IN_PERSON",
+                "revealMode": "TRADITIONAL",
+                "joinDeadline": "2099-12-20T18:00:00+05:30",
+                "leaveDeadline": "2099-12-21T18:00:00+05:30",
+                "sendByDate": "2020-01-01T00:00:00+00:00",
+                "exchangeDate": "2099-12-26T18:00:00+05:30",
+            },
+            owner_hdr,
+        )
+        assert st == 201
+        gid = grp["group"]["groupId"]
+        _call(f"{api_url}/groups/join", "POST", {"inviteCode": grp["group"]["inviteCode"]}, peer_hdr)
+        st, _ = _call(f"{api_url}/groups/{gid}/draw", "POST", {}, owner_hdr)
+        assert st == 200
+        return gid
+
+    gid_a = make_overdue_group(host_a, member_a, "Group Alpha")
+    gid_b = make_overdue_group(host_b, member_b, "Group Beta")
+
+    # 1. Ordinary members & strangers cannot access reminders (403)
+    for caller in (member_a, member_b, stranger):
+        st, _ = _call(f"{api_url}/reminders/pending", "GET", headers=caller)
+        assert st == 403
+        st, _ = _call(f"{api_url}/groups/{gid_a}/reminders/pending", "GET", headers=caller)
+        assert st == 403
+
+    # 2. Cross-group isolation: Host A cannot request Group B reminders directly (403)
+    st, _ = _call(f"{api_url}/reminders/pending?groupId={gid_b}", "GET", headers=host_a)
+    assert st == 403
+    st, _ = _call(f"{api_url}/groups/{gid_b}/reminders/pending", "GET", headers=host_a)
+    assert st == 403
+
+    # 3. Host A's /reminders/pending returns ONLY Group A and strips all emails
+    st, res_a = _call(f"{api_url}/reminders/pending", "GET", headers=host_a)
+    assert st == 200
+    assert [r["groupId"] for r in res_a["reminders"]] == [gid_a]
+    assert all("email" not in m for m in res_a["reminders"][0]["unsentMembers"])
+
+    # 4. Authorized group-scoped endpoint returns Group B only for Host B without emails
+    st, res_b = _call(f"{api_url}/groups/{gid_b}/reminders/pending", "GET", headers=host_b)
+    assert st == 200
+    assert len(res_b["reminders"]) == 1
+    assert res_b["reminders"][0]["groupId"] == gid_b
+    assert all("email" not in m for m in res_b["reminders"][0]["unsentMembers"])
+
+    # 5. Internal scheduled EventBridge invocation processes all overdue groups internally
+    scheduled_res = lambda_function.lambda_handler(
+        {"source": "aws.events", "detail-type": "Scheduled Event"},
+        context=None,
+    )
+    assert scheduled_res["status"] == "ok"
+    assert scheduled_res["overdueGroups"] == 2
+    all_emails = {
+        m["email"]
+        for r in scheduled_res["reminders"]
+        for m in r["unsentMembers"]
+    }
+    assert "membera.secret@example.com" in all_emails and "memberb.secret@example.com" in all_emails
+
+
+def test_cognito_jwt_authorizer_claims_and_production_local_auth_disabled(monkeypatch):
+    import json
+    import lambda_function
+    from db import SecretSantaRepository
+    from local_dynamo import InMemoryDynamoDB
+
+    stub = InMemoryDynamoDB()
+    repo = SecretSantaRepository(table_name="SecretSanta", dynamodb_resource=stub, dynamodb_client=stub)
+    lambda_function.set_repo(repo)
+    try:
+        # Simulate AWS Lambda runtime environment
+        monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "SecretSantaAPI")
+
+        # 1. Local /auth/session must be disabled when running inside AWS Lambda
+        disabled_res = lambda_function.lambda_handler(
+            {
+                "version": "2.0",
+                "rawPath": "/auth/session",
+                "requestContext": {"http": {"method": "POST", "path": "/auth/session"}},
+                "body": json.dumps({"name": "Riya", "email": "riya@example.com", "password": "simple"}),
+            }
+        )
+        assert disabled_res["statusCode"] == 404
+
+        # 2. Unauthenticated request without Cognito authorizer claims is rejected (401)
+        unauth_res = lambda_function.lambda_handler(
+            {
+                "version": "2.0",
+                "rawPath": "/me",
+                "requestContext": {"http": {"method": "GET", "path": "/me"}},
+            }
+        )
+        assert unauth_res["statusCode"] == 401
+
+        # 3. Request carrying API Gateway Cognito JWT authorizer claims succeeds cleanly
+        cognito_res = lambda_function.lambda_handler(
+            {
+                "version": "2.0",
+                "rawPath": "/me",
+                "requestContext": {
+                    "http": {"method": "GET", "path": "/me"},
+                    "authorizer": {
+                        "jwt": {
+                            "claims": {
+                                "sub": "9123a4b5-cognito-uuid-0001",
+                                "email": "cognito.user@example.com",
+                                "name": "Cognito User",
+                            }
+                        }
+                    },
+                },
+            }
+        )
+        assert cognito_res["statusCode"] == 200
+        payload = json.loads(cognito_res["body"])
+        assert payload["profile"]["userId"] == "9123a4b5-cognito-uuid-0001"
+        assert payload["profile"]["email"] == "cognito.user@example.com"
+        assert "passwordHash" not in payload["profile"]
+    finally:
+        lambda_function.set_repo(None)
