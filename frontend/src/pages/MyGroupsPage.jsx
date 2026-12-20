@@ -1,5 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client.js";
+import CountdownPill from "../components/CountdownPill.jsx";
 import CreateExchangeWizard from "../components/CreateExchangeWizard.jsx";
 import { getRoleBadgeClass, getRoleLabel } from "../utils/labels.js";
 
@@ -8,7 +9,14 @@ export default function MyGroupsPage({ user, groups, onOpenGroup, onRefresh }) {
   const [inviteCode, setInviteCode] = useState("");
   const [joining, setJoining] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const inviteInputRef = useRef(null);
+
+  useEffect(() => {
+    if (!groups?.some((g) => g.exchangeDate)) return undefined;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [groups]);
 
   const handleJoin = async (e) => {
     e.preventDefault();
@@ -69,8 +77,8 @@ export default function MyGroupsPage({ user, groups, onOpenGroup, onRefresh }) {
             Your Christmas Exchanges
           </h1>
           <p className="mt-2 text-base leading-relaxed text-[#4A5D55]">
-            Open a group to share your private wishlist, keep pairs apart, and unwrap your Secret Santa match when
-            everyone is ready.
+            Open a group to share your private wishlist, pick 1 person to avoid if needed, and unwrap your Secret Santa
+            match when everyone is ready.
           </p>
         </div>
 
@@ -199,10 +207,13 @@ export default function MyGroupsPage({ user, groups, onOpenGroup, onRefresh }) {
               onClick={() => onOpenGroup(g.groupId)}
               className="group rounded-3xl border border-[#E5DEC9] bg-white p-6 text-left shadow-xs transition duration-200 hover:-translate-y-0.5 hover:border-[#0F3D2E] hover:shadow-md"
             >
-              <div className="flex items-start justify-between gap-2">
-                <h2 className="min-w-0 flex-1 break-words text-xl font-bold text-[#0F3D2E] [overflow-wrap:anywhere] group-hover:text-[#9F1239]">
-                  {g.groupName || g.groupId}
-                </h2>
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                  <h2 className="min-w-0 break-words text-xl font-bold text-[#0F3D2E] [overflow-wrap:anywhere] group-hover:text-[#9F1239]">
+                    {g.groupName || g.groupId}
+                  </h2>
+                  <CountdownPill exchangeDate={g.exchangeDate} status={g.groupStatus || g.status} nowMs={nowMs} />
+                </div>
                 <span className={`shrink-0 rounded-full px-3 py-0.5 text-xs font-semibold ${getRoleBadgeClass(g.role)}`}>
                   {getRoleLabel(g.role)}
                 </span>

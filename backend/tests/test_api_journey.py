@@ -108,36 +108,50 @@ def test_full_user_journey_and_privacy_boundaries(api_url: str):
     assert st == 403
 
     # 5. Exclusions & Impossible Draw Detection
-    # Ananya blocks Vikram (mutual). Organizer also blocks Ananya-Meera, Ananya-Rahul, and Ananya-Kabir -> Ananya has 0 valid edges!
+    # Host cannot add organizer keep-apart rules between other players (403 Forbidden)
+    st_org_blk, _ = _call(
+        f"{api_url}/groups/{gid}/blocks",
+        "POST",
+        {"blockType": "ORGANIZER", "giverUserId": "u-ananya", "receiverUserId": "u-meera", "mutual": True},
+        rahul,
+    )
+    assert st_org_blk == 403
+
+    # Each player themselves can add up to 1 personal exclusion
     st, _ = _call(f"{api_url}/groups/{gid}/blocks", "POST", {"targetUserId": "u-vikram"}, ananya)
     assert st == 201
-    for target in ("u-meera", "u-rahul", "u-kabir"):
-        st, _ = _call(
-            f"{api_url}/groups/{gid}/blocks",
-            "POST",
-            {"blockType": "ORGANIZER", "giverUserId": "u-ananya", "receiverUserId": target, "mutual": True},
-            rahul,
-        )
-        assert st == 201
+    st_second, _ = _call(f"{api_url}/groups/{gid}/blocks", "POST", {"targetUserId": "u-meera"}, ananya)
+    assert st_second == 400
 
-    st, chk_fail = _call(f"{api_url}/groups/{gid}/draw/check", "POST", {}, rahul)
+    # Impossible draw check via personal mutual block in a 2-person group
+    _, two_grp = _call(
+        f"{api_url}/groups",
+        "POST",
+        {
+            "groupName": "Tiny 2P Pair",
+            "budget": 500,
+            "currency": "INR",
+            "deliveryMode": "IN_PERSON",
+            "revealMode": "TRADITIONAL",
+            "joinDeadline": "2099-12-20T18:00:00+05:30",
+            "leaveDeadline": "2099-12-21T18:00:00+05:30",
+            "sendByDate": "2099-12-23T18:00:00+05:30",
+            "exchangeDate": "2099-12-26T18:00:00+05:30",
+        },
+        rahul,
+    )
+    two_gid = two_grp["group"]["groupId"]
+    _call(f"{api_url}/groups/join", "POST", {"inviteCode": two_grp["group"]["inviteCode"]}, ananya)
+    assert _call(f"{api_url}/groups/{two_gid}/blocks", "POST", {"targetUserId": "u-rahul"}, ananya)[0] == 201
+
+    st, chk_fail = _call(f"{api_url}/groups/{two_gid}/draw/check", "POST", {}, rahul)
     assert st == 200
     assert chk_fail["feasible"] is False
-    assert "Ananya" in chk_fail["reason"]
 
-    st, draw_fail = _call(f"{api_url}/groups/{gid}/draw", "POST", {}, rahul)
+    st, draw_fail = _call(f"{api_url}/groups/{two_gid}/draw", "POST", {}, rahul)
     assert st == 409
 
-    # Remove organizer blocks so draw becomes feasible
-    for target in ("u-rahul", "u-kabir", "u-meera"):
-        st, _ = _call(
-            f"{api_url}/groups/{gid}/blocks",
-            "DELETE",
-            {"blockType": "ORGANIZER", "giverUserId": "u-ananya", "receiverUserId": target},
-            rahul,
-        )
-        assert st == 200
-
+    # Main 5-person group draw check passes & non-organizer cannot run draw
     st, chk_ok = _call(f"{api_url}/groups/{gid}/draw/check", "POST", {}, rahul)
     assert st == 200
     assert chk_ok["feasible"] is True

@@ -5,15 +5,20 @@ import InviteShareBar from "./InviteShareBar.jsx";
 
 const BUDGET_PRESETS = [500, 1000, 1500, 2000];
 
+const formatLocalDateTimeInput = (ms) => {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
 const buildDefaultDates = () => {
   const day = 86400000;
   const now = Date.now();
-  const fmt = (ms) => new Date(ms).toISOString().slice(0, 16);
   return {
-    joinDeadline: fmt(now + 2 * day),
-    leaveDeadline: fmt(now + 3 * day),
-    sendByDate: fmt(now + 5 * day),
-    exchangeDate: fmt(now + 7 * day),
+    joinDeadline: formatLocalDateTimeInput(now + 2 * day),
+    leaveDeadline: formatLocalDateTimeInput(now + 3 * day),
+    sendByDate: formatLocalDateTimeInput(now + 5 * day),
+    exchangeDate: formatLocalDateTimeInput(now + 7 * day),
   };
 };
 

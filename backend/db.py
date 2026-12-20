@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import hmac
+import io
 import os
 import re
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -68,6 +70,21 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_utc(iso_str: str | None) -> datetime:
+    """Parses ISO-8601 timestamps (including 'Z' or numeric offsets) into timezone-aware UTC."""
+    raw = str(iso_str or "").strip()
+    if not raw:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if raw.endswith("Z"):
+        raw = f"{raw[:-1]}+00:00"
+    elif "T" not in raw and len(raw) == 10:
+        raw = f"{raw}T00:00:00+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def _to_dynamo_value(value: Any) -> Any:
     """Recursively converts floats to Decimal for boto3 DynamoDB compatibility."""
     if isinstance(value, float):
@@ -106,6 +123,14 @@ def _generate_parcel_code() -> str:
 
 def _short_id(value: str) -> str:
     return hashlib.sha1(value.encode("utf-8")).hexdigest()[:8]
+
+
+def _csv_safe(value: Any) -> str:
+    """Prevents CSV/Excel formula injection on user-supplied strings."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
 
 
 def _generate_alias() -> str:
@@ -327,11 +352,21 @@ class SecretSantaRepository:
             IndexName="GSI1",
             KeyConditionExpression=Key("GSI1PK").eq(pk_user(user_id)) & Key("GSI1SK").begins_with("GROUP#"),
         )
-        return [
-            _from_dynamo_value(item)
-            for item in items
-            if item.get("status") == MemberStatus.ACTIVE
-        ]
+        active = [_from_dynamo_value(item) for item in items if item.get("status") == MemberStatus.ACTIVE]
+        for entry in active:
+            gid = entry.get("groupId")
+            if not gid:
+                continue
+            meta_resp = self._table.get_item(
+                Key={"PK": pk_group(gid), "SK": sk_meta()},
+            )
+            meta = _from_dynamo_value(meta_resp.get("Item") or {})
+            if meta:
+                entry["groupStatus"] = meta.get("status", entry.get("groupStatus", GroupStatus.OPEN))
+                entry["groupName"] = meta.get("groupName", entry.get("groupName"))
+                entry["exchangeDate"] = meta.get("exchangeDate", entry.get("exchangeDate"))
+                entry["sendByDate"] = meta.get("sendByDate", entry.get("sendByDate"))
+        return active
 
     def list_user_notifications(self, user_id: str, limit: int = 25) -> list[dict[str, Any]]:
         """Collects privacy-filtered recent updates across all active groups for the nav bell."""
@@ -591,7 +626,7 @@ class SecretSantaRepository:
         if any(m["userId"] == user_id and m["status"] == MemberStatus.ACTIVE for m in bundle["members"]):
             raise ConflictError("You are already an active member of this group.")
 
-        if now > meta["joinDeadline"] and meta["status"] == GroupStatus.OPEN:
+        if _parse_utc(now) > _parse_utc(meta["joinDeadline"]) and meta["status"] == GroupStatus.OPEN:
             raise ConflictError("The join deadline for this Secret Santa group has passed.")
 
         if meta["status"] == GroupStatus.DRAWING:
@@ -899,55 +934,10 @@ class SecretSantaRepository:
         mutual: bool = True,
         reason: str = "Organizer exclusion",
     ) -> list[dict[str, Any]]:
-        if giver_user_id == receiver_user_id:
-            raise ConflictError("Cannot exclude a participant from themselves.")
-        bundle = self.get_group_bundle(group_id, consistent_read=True)
-        meta = bundle["meta"]
-        if organizer_user_id != meta["organizerUserId"]:
-            raise ForbiddenError("Only the group organizer can set organizer exclusions.")
-        if meta["status"] != GroupStatus.OPEN:
-            raise ConflictError("Exclusions cannot be changed after the draw has run.")
-
-        members_by_id = {m["userId"]: m for m in bundle["members"]}
-        giver_member = members_by_id.get(giver_user_id)
-        receiver_member = members_by_id.get(receiver_user_id)
-        if (
-            not giver_member
-            or not receiver_member
-            or giver_member["status"] != MemberStatus.ACTIVE
-            or receiver_member["status"] != MemberStatus.ACTIVE
-        ):
-            raise NotFoundError("Both participants must be active members of the group.")
-        if not self._is_participating_member(meta, giver_member) or not self._is_participating_member(meta, receiver_member):
-            raise ConflictError("A non-participating organizer cannot be part of an exchange exclusion.")
-
-        now = utc_now_iso()
-        pairs = [(giver_user_id, receiver_user_id)]
-        if mutual:
-            pairs.append((receiver_user_id, giver_user_id))
-
-        items = [
-            {
-                "PK": pk_group(group_id),
-                "SK": sk_block(g, r, BlockType.ORGANIZER),
-                "entityType": "BLOCK",
-                "groupId": group_id,
-                "giverUserId": g,
-                "receiverUserId": r,
-                "blockType": str(BlockType.ORGANIZER),
-                "initiatedBy": organizer_user_id,
-                "reason": reason,
-                "createdAt": now,
-            }
-            for g, r in pairs
-        ]
-        self._client.transact_write_items(
-            TransactItems=[
-                {"Put": {"TableName": self.table_name, "Item": _serialize_item(item)}}
-                for item in items
-            ]
+        """Disallowed: hosts/organizers cannot keep pairs apart; only each player can avoid 1 person."""
+        raise ForbiddenError(
+            "Hosts and organizers cannot keep two players apart. Each participant can choose 1 person to avoid themselves."
         )
-        return items
 
     def remove_block(
         self,
@@ -979,7 +969,7 @@ class SecretSantaRepository:
                 None,
             )
             initiator = (existing_block or {}).get("initiatedBy") or giver_user_id
-            if caller_user_id not in (initiator, meta["organizerUserId"]):
+            if caller_user_id != initiator:
                 raise ForbiddenError("You can only remove your own personal block.")
 
         self._client.transact_write_items(
@@ -1325,7 +1315,7 @@ class SecretSantaRepository:
         if not target_member:
             raise NotFoundError("Active participant not found in this group.")
 
-        if is_self and now > meta["leaveDeadline"]:
+        if is_self and _parse_utc(now) > _parse_utc(meta["leaveDeadline"]):
             raise ConflictError("The leave timer has expired — you can no longer leave on your own.")
 
         resolved_reason = leave_reason.strip() or ("Removed by host" if not is_self else "Left group")
@@ -1853,13 +1843,15 @@ class SecretSantaRepository:
     def get_pending_reminders(self, now_iso: str | None = None) -> list[dict[str, Any]]:
         """Internal EventBridge query against sparse GSI2 for DRAWN groups past sendByDate."""
         cutoff = now_iso or utc_now_iso()
+        cutoff_dt = _parse_utc(cutoff)
+        cutoff_key = cutoff_dt.isoformat()
         items = self._query_all(
             IndexName="GSI2",
-            KeyConditionExpression=Key("GSI2PK").eq(gsi2_reminder_pk()) & Key("GSI2SK").lte(f"{cutoff}#~"),
+            KeyConditionExpression=Key("GSI2PK").eq(gsi2_reminder_pk()) & Key("GSI2SK").lte(f"{cutoff_key}#~"),
         )
         overdue = []
         for meta in items:
-            if meta.get("status") != GroupStatus.DRAWN or str(meta.get("sendByDate", "")) > cutoff:
+            if meta.get("status") != GroupStatus.DRAWN or _parse_utc(meta.get("sendByDate")) > cutoff_dt:
                 continue
             bundle = self.get_group_bundle(meta["groupId"], consistent_read=False)
             reminder = self._build_group_reminder(meta, bundle, include_emails=True)
@@ -1878,12 +1870,14 @@ class SecretSantaRepository:
         Enforces Host/Organizer ownership and never exposes participant emails.
         """
         cutoff = now_iso or utc_now_iso()
+        cutoff_dt = _parse_utc(cutoff)
+        cutoff_key = cutoff_dt.isoformat()
         if group_id:
             bundle = self.get_group_bundle(group_id, consistent_read=False)
             meta = bundle["meta"]
             if caller_user_id != meta["organizerUserId"]:
                 raise ForbiddenError("Only the group Host or Organizer can view pending gift reminders.")
-            if meta["status"] != GroupStatus.DRAWN or meta["sendByDate"] > cutoff:
+            if meta["status"] != GroupStatus.DRAWN or _parse_utc(meta["sendByDate"]) > cutoff_dt:
                 return []
             reminder = self._build_group_reminder(meta, bundle, include_emails=False)
             return [reminder] if reminder else []
@@ -1898,19 +1892,97 @@ class SecretSantaRepository:
 
         items = self._query_all(
             IndexName="GSI2",
-            KeyConditionExpression=Key("GSI2PK").eq(gsi2_reminder_pk()) & Key("GSI2SK").lte(f"{cutoff}#~"),
+            KeyConditionExpression=Key("GSI2PK").eq(gsi2_reminder_pk()) & Key("GSI2SK").lte(f"{cutoff_key}#~"),
         )
         overdue = []
         for meta in items:
             if meta["groupId"] not in hosted_group_ids or meta.get("organizerUserId") != caller_user_id:
                 continue
-            if meta.get("status") != GroupStatus.DRAWN or str(meta.get("sendByDate", "")) > cutoff:
+            if meta.get("status") != GroupStatus.DRAWN or _parse_utc(meta.get("sendByDate")) > cutoff_dt:
                 continue
             bundle = self.get_group_bundle(meta["groupId"], consistent_read=False)
             reminder = self._build_group_reminder(meta, bundle, include_emails=False)
             if reminder:
                 overdue.append(reminder)
         return overdue
+
+    def export_group_results(
+        self,
+        group_id: str,
+        caller_user_id: str,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Exports sanitized post-event group results (JSON rows + RFC-4180 CSV) for the Host/Organizer.
+        Requires the event to be COMPLETED or past exchangeDate, never exposes raw emails,
+        and preserves Mystery aliases when revealMode == FULLY_UNKNOWN.
+        """
+        now = now_iso or utc_now_iso()
+        bundle = self.get_group_bundle(group_id, consistent_read=True)
+        meta = bundle["meta"]
+        if caller_user_id != meta["organizerUserId"]:
+            raise ForbiddenError("Only the group Host or Organizer can export group results.")
+        if meta["status"] not in (GroupStatus.DRAWN, GroupStatus.COMPLETED):
+            raise ConflictError("Results can only be exported after names have been matched.")
+        if meta["status"] != GroupStatus.COMPLETED and _parse_utc(now) < _parse_utc(meta["exchangeDate"]):
+            raise ConflictError("Group results export unlocks after the exchange date or when the exchange is marked completed.")
+
+        members_by_id = {m["userId"]: m for m in bundle["members"]}
+        mystery_mode = meta.get("revealMode") == RevealMode.FULLY_UNKNOWN
+
+        rows: list[dict[str, Any]] = []
+        for a in bundle["assignments"]:
+            giver = members_by_id.get(a["giverUserId"], {})
+            receiver = members_by_id.get(a["receiverUserId"], {})
+            santa_label = giver.get("alias", "Secret Santa") if mystery_mode else giver.get("displayName", a["giverUserId"])
+            recipient_label = receiver.get("alias", "Recipient") if mystery_mode else receiver.get("displayName", a["receiverUserId"])
+            rows.append(
+                {
+                    "parcelCode": a.get("parcelCode", ""),
+                    "santa": santa_label,
+                    "recipient": recipient_label,
+                    "giftSent": bool(a.get("giftSent", False)),
+                    "sentAt": a.get("sentAt") or "",
+                    "giftReceived": bool(a.get("giftReceived", False)),
+                    "receivedAt": a.get("receivedAt") or "",
+                }
+            )
+        rows.sort(key=lambda r: (r["santa"].lower(), r["parcelCode"]))
+
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(["Group", "Exchange Date", "Privacy Style", "Gift Tag", "Secret Santa", "Recipient", "Gift Sent", "Sent At", "Gift Received", "Received At"])
+        for row in rows:
+            writer.writerow(
+                [
+                    _csv_safe(meta["groupName"]),
+                    _csv_safe(meta["exchangeDate"]),
+                    _csv_safe("Mystery Mode (Aliases)" if mystery_mode else "Classic Secret Santa"),
+                    _csv_safe(row["parcelCode"]),
+                    _csv_safe(row["santa"]),
+                    _csv_safe(row["recipient"]),
+                    "Yes" if row["giftSent"] else "No",
+                    _csv_safe(row["sentAt"]),
+                    "Yes" if row["giftReceived"] else "No",
+                    _csv_safe(row["receivedAt"]),
+                ]
+            )
+
+        return _from_dynamo_value(
+            {
+                "groupId": meta["groupId"],
+                "groupName": meta["groupName"],
+                "exchangeDate": meta["exchangeDate"],
+                "revealMode": meta["revealMode"],
+                "status": meta["status"],
+                "exportedAt": now,
+                "totalMatches": len(rows),
+                "sentCount": sum(1 for r in rows if r["giftSent"]),
+                "receivedCount": sum(1 for r in rows if r["giftReceived"]),
+                "results": rows,
+                "csv": buf.getvalue(),
+            }
+        )
 
     def ask_predefined_question(
         self,
@@ -2039,7 +2111,7 @@ class SecretSantaRepository:
 
         my_match = None
         my_assign = assign_by_giver.get(viewer_user_id) if can_participate else None
-        if can_participate and meta["status"] == GroupStatus.DRAWN and my_assign:
+        if can_participate and meta["status"] in (GroupStatus.DRAWN, GroupStatus.COMPLETED) and my_assign:
             rec = members_by_id[my_assign["receiverUserId"]]
             rec_profile = self.get_user_by_id(rec["userId"])
             reveal_mode = meta["revealMode"]
@@ -2112,10 +2184,7 @@ class SecretSantaRepository:
                 "targetName": members_by_id.get(b["receiverUserId"], {}).get("displayName", b["receiverUserId"]),
             }
             for b in bundle["blocks"]
-            if (
-                (b["blockType"] == BlockType.PERSONAL and b.get("initiatedBy") == viewer_user_id and b["giverUserId"] == viewer_user_id)
-                or (is_organizer and b["blockType"] == BlockType.ORGANIZER)
-            )
+            if b["blockType"] == BlockType.PERSONAL and b.get("initiatedBy") == viewer_user_id and b["giverUserId"] == viewer_user_id
         ]
 
         visible_events = (
@@ -2142,12 +2211,14 @@ class SecretSantaRepository:
             if q["receiverUserId"] == viewer_user_id
         ]
 
+        now_dt = _parse_utc(now)
+        exchange_dt = _parse_utc(meta["exchangeDate"])
+        leave_dt = _parse_utc(meta["leaveDeadline"])
+
         received_count = sum(1 for a in bundle["assignments"] if a.get("giftReceived"))
-        overdue_reminder = bool(
-            meta["status"] == GroupStatus.DRAWN
-            and now > meta["sendByDate"]
-            and my_assign
-            and not my_assign.get("giftSent")
+        event_ended = (
+            meta["status"] == GroupStatus.COMPLETED
+            or (meta["status"] == GroupStatus.DRAWN and now_dt >= exchange_dt)
         )
 
         return {
@@ -2173,8 +2244,10 @@ class SecretSantaRepository:
                 "canParticipate": can_participate,
                 "canTransferHost": can_transfer_host,
                 "receivedCount": received_count,
-                "leaveDeadlinePassed": now > meta["leaveDeadline"],
-                "overdueReminder": overdue_reminder,
+                "eventEnded": event_ended,
+                "canComplete": is_organizer and meta["status"] == GroupStatus.DRAWN,
+                "canExportResults": is_organizer and meta["status"] in (GroupStatus.DRAWN, GroupStatus.COMPLETED) and event_ended,
+                "leaveDeadlinePassed": now_dt > leave_dt,
             },
             "myWishlist": _from_dynamo_value(viewer.get("wishlistSnapshot", [])),
             "myAlias": viewer.get("alias"),

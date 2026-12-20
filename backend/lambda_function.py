@@ -142,6 +142,26 @@ def _response(status_code: int, body: dict[str, Any] | None = None, origin: str 
     }
 
 
+def _file_response(
+    status_code: int,
+    body_text: str,
+    content_type: str,
+    filename: str,
+    origin: str = "",
+) -> dict[str, Any]:
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", filename).strip("-") or "export.csv"
+    headers = {
+        "Content-Type": content_type,
+        "Content-Disposition": f'attachment; filename="{safe_name}"',
+        **_cors_headers(origin),
+    }
+    return {
+        "statusCode": status_code,
+        "headers": headers,
+        "body": body_text,
+    }
+
+
 def _extract_user_claims(event: dict[str, Any]) -> dict[str, str]:
     """Reads Cognito JWT claims from API Gateway HTTP API v2 authorizer context."""
     claims = (
@@ -381,6 +401,27 @@ def _route_request(
         if not result:
             raise ValueError("Provide giftSent or giftReceived.")
         return _response(200, result, origin=origin)
+
+    m_cmp = re.fullmatch(r"/groups/([^/]+)/complete", path)
+    if m_cmp and method == "POST":
+        group = repo.complete_group(unquote(m_cmp.group(1)), uid)
+        return _response(200, {"group": group}, origin=origin)
+
+    m_exp = re.fullmatch(r"/groups/([^/]+)/export", path)
+    if m_exp and method == "GET":
+        gid = unquote(m_exp.group(1))
+        export = repo.export_group_results(gid, uid)
+        fmt = str((query_params or {}).get("format", "json")).strip().lower()
+        if fmt == "csv":
+            slug = re.sub(r"[^a-z0-9]+", "-", str(export.get("groupName", gid)).lower()).strip("-") or gid
+            return _file_response(
+                200,
+                export["csv"],
+                "text/csv; charset=utf-8",
+                f"{slug}-results.csv",
+                origin=origin,
+            )
+        return _response(200, export, origin=origin)
 
     return _response(404, {"error": "That action is not available right now."}, origin=origin)
 

@@ -1,11 +1,12 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api/client.js";
+import CountdownPill from "../components/CountdownPill.jsx";
 import CreateExchangeWizard from "../components/CreateExchangeWizard.jsx";
 import { getRoleBadgeClass, getRoleLabel } from "../utils/labels.js";
 
 function formatExchangeDate(dateStr) {
   if (!dateStr) return "";
-  const parsed = new Date(`${dateStr}T00:00:00`);
+  const parsed = new Date(String(dateStr).includes("T") ? dateStr : `${dateStr}T00:00:00`);
   if (Number.isNaN(parsed.getTime())) return dateStr;
   return parsed.toLocaleDateString("en-US", {
     month: "short",
@@ -28,7 +29,14 @@ export default function HomePage({
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
   const [busy, setBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const inviteInputRef = useRef(null);
+
+  useEffect(() => {
+    if (!groups?.some((g) => g.exchangeDate)) return undefined;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [groups]);
 
   const focusJoinInput = () => {
     inviteInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -369,10 +377,13 @@ export default function HomePage({
                   className="group flex flex-col justify-between rounded-2xl border border-[#E5DEC9] bg-[#FBF8F2] p-5 text-left transition duration-200 hover:-translate-y-0.5 hover:border-[#0F3D2E] hover:bg-white hover:shadow-md"
                 >
                   <div>
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="font-display min-w-0 flex-1 break-words text-lg font-bold text-[#0F3D2E] [overflow-wrap:anywhere] group-hover:text-[#9F1239]">
-                        {g.groupName || g.groupId}
-                      </span>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        <span className="font-display min-w-0 break-words text-lg font-bold text-[#0F3D2E] [overflow-wrap:anywhere] group-hover:text-[#9F1239]">
+                          {g.groupName || g.groupId}
+                        </span>
+                        <CountdownPill exchangeDate={g.exchangeDate} status={g.groupStatus || g.status} nowMs={nowMs} />
+                      </div>
                       <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-semibold ${getRoleBadgeClass(g.role)}`}>
                         {getRoleLabel(g.role)}
                       </span>
@@ -388,8 +399,8 @@ export default function HomePage({
                         </span>
                       </div>
                       {g.exchangeDate && (
-                        <p className="text-xs font-medium text-[#6B7D75]">
-                          Exchange date: {formatExchangeDate(g.exchangeDate)}
+                        <p className="pt-0.5 text-xs font-medium text-[#6B7D75]">
+                          Exchange: {formatExchangeDate(g.exchangeDate)}
                         </p>
                       )}
                     </div>

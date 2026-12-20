@@ -4,6 +4,7 @@ import ImpossibleDrawModal from "../components/ImpossibleDrawModal.jsx";
 import InviteShareBar from "../components/InviteShareBar.jsx";
 import { CardSkeleton } from "../components/LoadingSkeleton.jsx";
 import MatchRevealCard from "../components/MatchRevealCard.jsx";
+import { getExchangeCountdown } from "../utils/countdown.js";
 import { getDeliveryLabel, getRevealLabel, getRoleBadgeClass, getRoleLabel } from "../utils/labels.js";
 
 function formatShortDate(dateStr) {
@@ -81,8 +82,6 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
 
   // Block & Organizer controls state
   const [blockTarget, setBlockTarget] = useState("");
-  const [orgGiver, setOrgGiver] = useState("");
-  const [orgReceiver, setOrgReceiver] = useState("");
   const [openMenuUserId, setOpenMenuUserId] = useState(null);
   const [transferBusy, setTransferBusy] = useState(false);
   const [trackingBusy, setTrackingBusy] = useState(false);
@@ -95,8 +94,16 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
   const [impossibleWarning, setImpossibleWarning] = useState("");
   const [leavingBusy, setLeavingBusy] = useState(false);
   const [drawBusy, setDrawBusy] = useState(false);
+  const [completeBusy, setCompleteBusy] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [toast, setToast] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+
+  useEffect(() => {
+    const timerId = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timerId);
+  }, []);
 
   const loadRoom = async () => {
     try {
@@ -107,7 +114,7 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
       setView(roomData);
       setSavedWishlists(wlData.wishlists || []);
       setErrorMsg("");
-      if (roomData.group.status === "DRAWN") {
+      if (roomData.group.status === "DRAWN" || roomData.group.status === "COMPLETED") {
         setTab((prev) => (prev === "overview" ? "match" : prev));
       }
       if (onActivity) onActivity();
@@ -308,23 +315,6 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
     }
   };
 
-  const handleOrganizerBlock = async (e) => {
-    e.preventDefault();
-    if (!orgGiver || !orgReceiver) return;
-    setErrorMsg("");
-    try {
-      await apiRequest(`/groups/${groupId}/blocks`, {
-        method: "POST",
-        user,
-        body: { blockType: "ORGANIZER", giverUserId: orgGiver, receiverUserId: orgReceiver, mutual: true },
-      });
-      setToast("Saved host keep-apart rule.");
-      await loadRoom();
-    } catch (err) {
-      setErrorMsg(err.message);
-    }
-  };
-
   const handleRemoveBlock = async (blk) => {
     setErrorMsg("");
     try {
@@ -462,7 +452,55 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
     }
   };
 
-  const activeStep = group.status === "OPEN" ? 1 : group.receivedCount > 0 ? 3 : 2;
+  const activeStep = group.status === "OPEN" ? 1 : group.status === "COMPLETED" || group.receivedCount > 0 ? 3 : 2;
+  const countdown = getExchangeCountdown(group.exchangeDate, nowMs, group.status);
+
+  const handleCompleteExchange = async () => {
+    setCompleteBusy(true);
+    setErrorMsg("");
+    setToast("");
+    try {
+      await apiRequest(`/groups/${groupId}/complete`, {
+        method: "POST",
+        user,
+        body: {},
+      });
+      setToast("Exchange marked as completed! You can now export the group results.");
+      await loadRoom();
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setCompleteBusy(false);
+    }
+  };
+
+  const handleExportResults = async (format) => {
+    setExportBusy(true);
+    setErrorMsg("");
+    try {
+      const data = await apiRequest(`/groups/${groupId}/export`, { user });
+      const slug = (group.groupName || groupId)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      const content = format === "csv" ? data.csv : JSON.stringify(data, null, 2);
+      const mimeType = format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8";
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${slug || "secret-santa"}-results.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      setToast(`Exported group results (${format.toUpperCase()}).`);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setExportBusy(false);
+    }
+  };
 
   return (
     <div className="animate-page space-y-8">
@@ -480,20 +518,59 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
             <h2 className="mt-2 break-words text-2xl font-bold text-[#0F3D2E] [overflow-wrap:anywhere] sm:text-3xl">{group.groupName}</h2>
           </div>
 
-          {!group.isOrganizer && (
-            <button
-              type="button"
-              disabled={group.leaveDeadlinePassed || leavingBusy}
-              onClick={handleLeaveGroup}
-              className="rounded-xl border border-[#FECDD3] bg-[#FFF1F2] px-4 py-2 text-sm font-semibold text-[#9F1239] hover:bg-[#FFE4E6] disabled:opacity-40"
-            >
-              {group.leaveDeadlinePassed
-                ? "Too late to leave"
-                : leavingBusy
-                  ? "Leaving..."
-                  : "Leave Group"}
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {countdown.isValid && (
+              <div
+                className={`inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-sm shadow-2xs ${
+                  countdown.completed
+                    ? "border-[#D8CEB8] bg-[#F3EFE6] text-[#4A5D55]"
+                    : countdown.isToday
+                    ? "border-[#FECDD3] bg-[#FFF1F2] text-[#9F1239]"
+                    : countdown.passed
+                    ? "border-[#E5DEC9] bg-[#FBF8F2] text-[#6B7D75]"
+                    : "border-[#FDE68A] bg-gradient-to-r from-[#FFFBEB] to-[#FEF3C7]/60 text-[#92400E]"
+                }`}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-4 w-4 shrink-0 opacity-85"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7v5l3 2" />
+                </svg>
+                {!countdown.completed && !countdown.isToday && !countdown.passed && (
+                  <span className="text-xs font-medium opacity-80">Exchange in</span>
+                )}
+                <span
+                  data-testid="exchange-countdown"
+                  className="font-semibold tabular-nums"
+                >
+                  {countdown.liveLabel}
+                </span>
+              </div>
+            )}
+
+            {!group.isOrganizer && (
+              <button
+                type="button"
+                disabled={group.leaveDeadlinePassed || leavingBusy}
+                onClick={handleLeaveGroup}
+                className="rounded-xl border border-[#FECDD3] bg-[#FFF1F2] px-4 py-2 text-sm font-semibold text-[#9F1239] hover:bg-[#FFE4E6] disabled:opacity-40"
+              >
+                {group.leaveDeadlinePassed
+                  ? "Too late to leave"
+                  : leavingBusy
+                    ? "Leaving..."
+                    : "Leave Group"}
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="mt-4">
@@ -556,10 +633,10 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
               </svg>
             </span>
             <div className="min-w-0 flex-1">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-[#6B7D75]">Exchange &amp; Progress</p>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#6B7D75]">Key Dates &amp; Progress</p>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="text-sm font-bold text-[#0F3D2E]">
-                  {new Date(group.exchangeDate).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+                  {formatShortDate(group.exchangeDate)}
                 </span>
                 <span className="rounded-full bg-[#ECFDF5] px-2 py-0.5 text-[11px] font-semibold text-[#065F46]">
                   {group.receivedCount}/{participatingMembers.length} received
@@ -608,13 +685,6 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
         </div>
       </div>
 
-      {group.overdueReminder && (
-        <div className="rounded-xl border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-sm font-semibold text-[#92400E]">
-          Friendly reminder: Your gift send date ({new Date(group.sendByDate).toLocaleDateString()}) has passed and
-          your gift isn&apos;t marked sent yet.
-        </div>
-      )}
-
       {toast && (
         <div className="rounded-xl border border-[#A7F3D0] bg-[#ECFDF5] px-4 py-3 text-sm font-semibold text-[#065F46]">
           {toast}
@@ -632,10 +702,10 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
           {
             id: "match",
             label: !canParticipate
-              ? group.status === "DRAWN"
+              ? group.status === "DRAWN" || group.status === "COMPLETED"
                 ? "Gift Delivery Schedule"
                 : "Organizer Overview"
-              : group.status === "DRAWN"
+              : group.status === "DRAWN" || group.status === "COMPLETED"
               ? "My Match & Wishlist"
               : "Match, Wishlist & Rules",
           },
@@ -735,6 +805,7 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
                 group={group}
                 myMatch={myMatch}
                 predefinedQuestions={predefinedQuestions}
+                readOnly={group.status === "COMPLETED"}
                 onToggleSent={(sent) => handleTrackingUpdate({ giftSent: sent })}
                 onAskQuestion={async (questionKey) => {
                   await apiRequest(`/groups/${groupId}/qa`, { method: "POST", user, body: { questionKey } });
@@ -743,25 +814,27 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
                 }}
               />
 
-              {group.status === "DRAWN" && (
+              {(group.status === "DRAWN" || group.status === "COMPLETED") && (
                 <div className="grid gap-5 md:grid-cols-2">
                   <div className="rounded-2xl border border-[#E5DEC9] bg-white p-6">
                     <h3 className="text-lg font-bold text-[#0F3D2E]">Gift Delivery Checkboxes</h3>
                     <p className="mt-1 text-sm text-[#4A5D55]">
-                      Tick each box when you send your match&apos;s gift and when your own gift arrives. Your Secret Santa stays hidden.
+                      {group.status === "COMPLETED"
+                        ? "This exchange is completed and delivery statuses are locked."
+                        : "Tick each box when you send your match's gift and when your own gift arrives. Your Secret Santa stays hidden."}
                     </p>
                     <div className="mt-4 grid gap-3 sm:grid-cols-2">
                       <label
-                        className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition ${
+                        className={`flex items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition ${
                           myMatch?.giftSent
                             ? "border-[#0F3D2E] bg-[#ECFDF5] text-[#065F46]"
                             : "border-[#E5DEC9] bg-[#FBF8F2] text-[#172621] hover:border-[#0F3D2E]"
-                        } ${trackingBusy ? "opacity-60" : ""}`}
+                        } ${trackingBusy || group.status === "COMPLETED" ? "cursor-not-allowed opacity-65" : "cursor-pointer"}`}
                       >
                         <input
                           type="checkbox"
                           checked={Boolean(myMatch?.giftSent)}
-                          disabled={trackingBusy}
+                          disabled={trackingBusy || group.status === "COMPLETED"}
                           onChange={(e) => handleTrackingUpdate({ giftSent: e.target.checked })}
                           className="h-4 w-4 rounded accent-[#0F3D2E]"
                         />
@@ -769,16 +842,16 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
                       </label>
 
                       <label
-                        className={`flex cursor-pointer items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition ${
+                        className={`flex items-center gap-3 rounded-xl border px-4 py-3 text-sm font-semibold transition ${
                           myIncomingGift?.giftReceived
                             ? "border-[#0F3D2E] bg-[#ECFDF5] text-[#065F46]"
                             : "border-[#E5DEC9] bg-[#FBF8F2] text-[#172621] hover:border-[#0F3D2E]"
-                        } ${trackingBusy ? "opacity-60" : ""}`}
+                        } ${trackingBusy || group.status === "COMPLETED" ? "cursor-not-allowed opacity-65" : "cursor-pointer"}`}
                       >
                         <input
                           type="checkbox"
                           checked={Boolean(myIncomingGift?.giftReceived)}
-                          disabled={trackingBusy}
+                          disabled={trackingBusy || group.status === "COMPLETED"}
                           onChange={(e) => handleTrackingUpdate({ giftReceived: e.target.checked })}
                           className="h-4 w-4 rounded accent-[#0F3D2E]"
                         />
@@ -1182,60 +1255,54 @@ export default function GroupRoomPage({ user, groupId, onBack, onLeftGroup, onAc
             )}
           </div>
 
-          {group.isOrganizer && group.status === "OPEN" && (
-            <div className="rounded-2xl border border-[#E5DEC9] bg-white p-6">
-              <h3 className="text-lg font-bold text-[#0F3D2E]">{leaderTitle} Rules: Keep Pairs Apart</h3>
-              <p className="mt-1 text-sm text-[#4A5D55]">
-                Keep specific people (such as partners or roommates) from drawing each other.
-              </p>
-              <form onSubmit={handleOrganizerBlock} className="mt-4 flex flex-wrap gap-2">
-                <select
-                  value={orgGiver}
-                  onChange={(e) => setOrgGiver(e.target.value)}
-                  className="flex-1 rounded-lg border border-[#D8CEB8] bg-[#FBF8F2] px-3 py-2 text-sm"
-                >
-                  <option value="">Person A...</option>
-                  {participatingMembers.map((m) => (
-                    <option key={m.userId} value={m.userId}>{m.displayName}</option>
-                  ))}
-                </select>
-                <select
-                  value={orgReceiver}
-                  onChange={(e) => setOrgReceiver(e.target.value)}
-                  className="flex-1 rounded-lg border border-[#D8CEB8] bg-[#FBF8F2] px-3 py-2 text-sm"
-                >
-                  <option value="">Person B...</option>
-                  {participatingMembers.map((m) => (
-                    <option key={m.userId} value={m.userId}>{m.displayName}</option>
-                  ))}
-                </select>
-                <button type="submit" className="rounded-lg bg-[#0F3D2E] px-4 py-2 text-sm font-semibold text-white">
-                  Keep Apart
-                </button>
-              </form>
+          <DeliveryManifestCard manifest={distributionManifest} group={group} />
 
-              <div className="mt-3 space-y-2">
-                {visibleBlocks.map((b) => {
-                  const giverName = members.find((m) => m.userId === b.giverUserId)?.displayName || b.giverUserId;
-                  return (
-                    <div
-                      key={`${b.giverUserId}-${b.receiverUserId}-${b.blockType}`}
-                      className="flex items-center justify-between rounded-lg bg-[#FBF8F2] px-3.5 py-2 text-sm"
-                    >
-                      <span>{giverName} ↔ {b.targetName}</span>
-                      {b.blockType === "ORGANIZER" && (
-                        <button type="button" onClick={() => handleRemoveBlock(b)} className="text-xs font-semibold text-[#9F1239] underline">
-                          Remove
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
+          {group.isOrganizer && (group.status === "DRAWN" || group.status === "COMPLETED") && (
+            <div className="rounded-2xl border border-[#E5DEC9] bg-white p-6">
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#B45309]">After the Event</p>
+              <h3 className="mt-1 text-lg font-bold text-[#0F3D2E]">Export Group Results</h3>
+              <p className="mt-1 text-sm text-[#4A5D55]">
+                {group.revealMode === "FULLY_UNKNOWN"
+                  ? "Exports Mystery nicknames, gift tags, and delivery tracking after the event ends."
+                  : "Downloads the full gift summary (Secret Santas, recipients, tags, and dates) after the event ends."}
+              </p>
+
+              <div className="mt-4 flex flex-wrap gap-2.5">
+                {group.canComplete && (
+                  <button
+                    type="button"
+                    disabled={completeBusy}
+                    onClick={handleCompleteExchange}
+                    className="rounded-xl border border-[#0F3D2E] bg-white px-4 py-2 text-sm font-semibold text-[#0F3D2E] hover:bg-[#ECFDF5] disabled:opacity-50"
+                  >
+                    {completeBusy ? "Completing..." : "Mark Exchange Completed"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={exportBusy || !group.canExportResults}
+                  onClick={() => handleExportResults("csv")}
+                  className="rounded-xl bg-[#9F1239] px-4 py-2 text-sm font-semibold text-white hover:bg-[#881337] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Export CSV
+                </button>
+                <button
+                  type="button"
+                  disabled={exportBusy || !group.canExportResults}
+                  onClick={() => handleExportResults("json")}
+                  className="rounded-xl border border-[#D8CEB8] bg-[#FBF8F2] px-4 py-2 text-sm font-semibold text-[#172621] hover:bg-[#F3EFE6] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  Export JSON
+                </button>
               </div>
+
+              {!group.canExportResults && (
+                <p className="mt-2 text-xs text-[#6B7D75]">
+                  Unlocks on {formatShortDate(group.exchangeDate)} or when you mark the exchange completed.
+                </p>
+              )}
             </div>
           )}
-
-          <DeliveryManifestCard manifest={distributionManifest} group={group} />
         </div>
       )}
 

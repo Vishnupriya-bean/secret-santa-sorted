@@ -9,6 +9,7 @@ export default function MatchRevealCard({
   predefinedQuestions,
   onToggleSent,
   onAskQuestion,
+  readOnly = false,
 }) {
   const seenAnimKey =
     myMatch && userId && group?.groupId
@@ -379,8 +380,8 @@ export default function MatchRevealCard({
             </button>
 
             <label
-              className={`inline-flex cursor-pointer items-center gap-2.5 rounded-xl px-4 py-2.5 text-sm font-semibold shadow-md transition ${
-                busy ? "cursor-wait opacity-60" : ""
+              className={`inline-flex items-center gap-2.5 rounded-xl px-4 py-2.5 text-sm font-semibold shadow-md transition ${
+                readOnly ? "cursor-not-allowed opacity-70" : busy ? "cursor-wait opacity-60" : "cursor-pointer"
               } ${
                 myMatch.giftSent
                   ? "border border-[#FCD34D]/60 bg-[#0B2B20] text-[#FCD34D] hover:bg-[#0F3D2E]"
@@ -390,7 +391,7 @@ export default function MatchRevealCard({
               <input
                 type="checkbox"
                 checked={Boolean(myMatch.giftSent)}
-                disabled={busy}
+                disabled={busy || readOnly}
                 onChange={handleSentToggle}
                 className="h-4 w-4 rounded border-white/40 accent-[#FCD34D]"
               />
